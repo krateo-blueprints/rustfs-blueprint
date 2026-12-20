@@ -30,6 +30,12 @@ after bootstrap. Nothing here pretends otherwise.
 `s3:ListBucket`, so give it a dedicated bucket plus that permission instead of a prefix: with a prefix-conditioned
 listing RustFS 1.1.0 answers 403 for a missing key (see docs/configuration.md).
 
+**Why the data survives an uninstall.** It comes from Kubernetes semantics plus the StorageClass, not from a Helm
+annotation: the distributed PVCs are created by the StatefulSet's volumeClaimTemplates, so Helm never owns them and
+`helm uninstall` leaves them (the upstream chart's `helm.sh/resource-policy: keep` only covers its standalone PVC); the
+class this chart creates has `reclaimPolicy: Retain`, so the PVs stay when a claim is removed. The e2e proves the PVCs (same
+uids), the PVs, the objects and the locks come back identical after an uninstall and a reinstall.
+
 ## Install
 
 Not installed by hand. It is pinned as a component of the Krateo installer and rendered as a composition by

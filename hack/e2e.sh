@@ -30,8 +30,8 @@ CERT_MANAGER_VERSION=${CERT_MANAGER_VERSION:-v1.22.0}
 NS_BAO=bao; NS=store; NS_A=app-a; NS_B=app-b; NS_O=other
 AWSCLI_IMAGE=amazon/aws-cli:2.22.35@sha256:6977c83ae3dc99f28fcf8276b9ea5eec33833cd5be40574b34112e98113ec7a2
 BUSYBOX_IMAGE=busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
-IDS="recorder reader holder writer verifier copier scoped"
-ALLID="$NS_A/recorder $NS_A/reader $NS_A/holder $NS_B/writer $NS_B/verifier $NS_B/copier $NS_B/scoped"
+IDS="recorder reader holder writer verifier copier scoped ledger-writer ledger-reader"
+ALLID="$NS_A/recorder $NS_A/reader $NS_A/holder $NS_B/writer $NS_B/verifier $NS_B/copier $NS_B/scoped $NS_B/ledger-writer $NS_B/ledger-reader"
 CLUSTER_CREATED=0
 DONE=0
 
@@ -195,6 +195,7 @@ storageClass:
 buckets:
   - {name: pam-recordings, objectLock: {mode: COMPLIANCE, days: 730}}
   - {name: audit-export, objectLock: {mode: COMPLIANCE, days: 730}}
+  - {name: erasure-ledger, objectLock: {mode: COMPLIANCE, days: 730}}
 identities:
   - name: recorder
     secret: {name: recorder-s3, namespace: $NS_A}
@@ -240,6 +241,21 @@ identities:
         objects: [{bucket: audit-export, prefix: export/}]
       - actions: [s3:ListBucket]
         buckets: [{bucket: audit-export, listPrefix: export/}]
+  # the third bucket: an append-only ledger. Its writer puts only; its reader gets and lists (unconditional ListBucket)
+  - name: ledger-writer
+    secret: {name: ledger-writer-s3, namespace: $NS_B}
+    client: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $NS_B}}, podSelector: {matchLabels: {client: ledger-writer}}}
+    statements:
+      - actions: [s3:PutObject, s3:PutObjectRetention]
+        objects: [{bucket: erasure-ledger}]
+  - name: ledger-reader
+    secret: {name: ledger-reader-s3, namespace: $NS_B}
+    client: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $NS_B}}, podSelector: {matchLabels: {client: ledger-reader}}}
+    statements:
+      - actions: [s3:GetObject]
+        objects: [{bucket: erasure-ledger}]
+      - actions: [s3:ListBucket]
+        buckets: [{bucket: erasure-ledger}]
   - name: copier
     secret: {name: copier-s3, namespace: $NS_B}
     client: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $NS_B}}, podSelector: {matchLabels: {client: copier}}}
@@ -271,7 +287,7 @@ K -n $NS get secret rustfs-root >/dev/null 2>&1 && record K "the root Secret exi
 expect K "no static token anywhere: no kms-secret, no RUSTFS_KMS_VAULT_TOKEN in the pod spec" $( ! K -n $NS get secret -o name | grep -q kms-secret && ! K -n $NS get sts rustfs -o json | grep -q RUSTFS_KMS_VAULT_TOKEN && echo 1 || echo 0) "secrets: $(K -n $NS get secret -o name | tr '\n' ' ')"
 helm get values rustfs -n $NS -o json 2>/dev/null | grep -qiE 'secret_key|access_key|RUSTFS_SECRET' && record K "the root credential is not in the Helm release values" FAIL "found" || record K "the root credential is not in the Helm release values" PASS "none"
 for id in recorder reader holder; do K -n $NS_A get secret $id-s3 >/dev/null 2>&1 && record K "Secret $NS_A/$id-s3 exists" PASS "keys: $(K -n $NS_A get secret $id-s3 -o jsonpath='{.data}' | jq -r 'keys|join(",")')" || record K "Secret $NS_A/$id-s3 exists" FAIL missing; done
-for id in writer verifier copier scoped; do K -n $NS_B get secret $id-s3 >/dev/null 2>&1 && record K "Secret $NS_B/$id-s3 exists" PASS ok || record K "Secret $NS_B/$id-s3 exists" FAIL missing; done
+for id in writer verifier copier scoped ledger-writer ledger-reader; do K -n $NS_B get secret $id-s3 >/dev/null 2>&1 && record K "Secret $NS_B/$id-s3 exists" PASS ok || record K "Secret $NS_B/$id-s3 exists" FAIL missing; done
 K get sc rustfs-retain -o json | jq -e '.reclaimPolicy=="Retain" and .volumeBindingMode=="WaitForFirstConsumer" and (.metadata.annotations["helm.sh/resource-policy"]=="keep")' >/dev/null && record K "StorageClass rustfs-retain: Retain, WaitForFirstConsumer, resource-policy keep" PASS ok || record K "StorageClass rustfs-retain" FAIL "$(K get sc rustfs-retain -o yaml | head -20)"
 K -n $NS get pvc -o json | jq -e '[.items[] | select(.metadata.name|startswith("data-rustfs-"))] | length==4 and all(.spec.storageClassName=="rustfs-retain" and .status.phase=="Bound")' >/dev/null && record K "4 data PVCs bound to the chart's StorageClass" PASS ok || record K "4 data PVCs bound" FAIL "$(K -n $NS get pvc)"
 pvs=$(K get pv -o json | jq -r '[.items[] | select(.spec.claimRef.namespace=="store") | .spec.persistentVolumeReclaimPolicy] | unique | join(",")')
@@ -298,8 +314,8 @@ spec:
   securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
 Y
 }
-for id in recorder reader holder; do mkclient $NS_A $id; done; for id in writer verifier copier scoped; do mkclient $NS_B $id; done
-ns_of() { case $1 in writer|verifier|copier|scoped) echo $NS_B;; *) echo $NS_A;; esac; }
+for id in recorder reader holder; do mkclient $NS_A $id; done; for id in writer verifier copier scoped ledger-writer ledger-reader; do mkclient $NS_B $id; done
+ns_of() { case $1 in writer|verifier|copier|scoped|ledger-writer|ledger-reader) echo $NS_B;; *) echo $NS_A;; esac; }
 for id in $IDS; do K -n "$(ns_of $id)" wait --for=condition=Ready pod/c-$id --timeout=300s >/dev/null 2>&1 || fatal run "client $id" "not Ready"; done
 # as ID args...: runs `aws s3api args` as that identity; sets OUT (stdout+stderr) and RC
 as() { local id=$1; shift; OUT=$(K -n "$(ns_of $id)" exec c-$id -- aws "$@" 2>&1); RC=$?; }
@@ -389,6 +405,33 @@ denied && record V "NEGATIVE: prefix-scoped ListBucket, GET of a missing key und
 as scoped s3api list-objects-v2 --bucket audit-export --prefix export/; { [ $RC = 0 ] && echo "$OUT" | grep -q 'export/o1'; } && record V "the prefix-scoped identity can list inside its prefix" PASS ok || record V "the prefix-scoped identity can list inside its prefix" FAIL "$OUT"
 as scoped s3api list-objects-v2 --bucket audit-export --prefix other/; denied && record V "the prefix-scoped identity cannot list outside its prefix" PASS ok || record V "the prefix-scoped identity cannot list outside" FAIL "$OUT"
 
+# ---------------------------------------------------------------- G: the third bucket (append-only ledger)
+sec "G: erasure-ledger, a third COMPLIANCE bucket declared in the same values list"
+as ledger-writer s3api put-object --bucket erasure-ledger --key ledger/e1 --body /etc/hostname
+LVID=$(printf '%s' "$OUT" | sed -n 's/.*"VersionId": *"\([^"]*\)".*/\1/p' | head -1)
+{ [ $RC = 0 ] && [ -n "$LVID" ]; } && record G "the ledger writer appends to erasure-ledger" PASS "version recorded" || record G "the ledger writer appends to erasure-ledger" FAIL "rc=$RC $OUT"
+as ledger-writer s3api get-object --bucket erasure-ledger --key ledger/e1 /tmp/x; denied && record G "the ledger writer cannot read back" PASS ok || record G "the ledger writer cannot read back" FAIL "$OUT"
+as ledger-writer s3api list-objects-v2 --bucket erasure-ledger; denied && record G "the ledger writer cannot list" PASS ok || record G "the ledger writer cannot list" FAIL "$OUT"
+as ledger-writer s3api put-object --bucket audit-export --key g/x --body /etc/hostname; denied && record G "the ledger writer is refused on audit-export" PASS ok || record G "the ledger writer is refused on audit-export" FAIL "$OUT"
+as ledger-writer s3api put-object --bucket pam-recordings --key g/x --body /etc/hostname; denied && record G "the ledger writer is refused on pam-recordings" PASS ok || record G "the ledger writer is refused on pam-recordings" FAIL "$OUT"
+as ledger-reader s3api head-object --bucket erasure-ledger --key ledger/does-not-exist
+notfound && record G "ledger reader: HEAD of a missing key -> 404" PASS "$(printf '%s' "$OUT" | cut -c1-100)" || record G "ledger reader: HEAD of a missing key -> 404" FAIL "rc=$RC $OUT"
+as ledger-reader s3api get-object --bucket erasure-ledger --key ledger/does-not-exist /tmp/x
+{ notfound && printf '%s' "$OUT" | grep -q NoSuchKey; } && record G "ledger reader: GET of a missing key -> NoSuchKey" PASS ok || record G "ledger reader: GET of a missing key -> NoSuchKey" FAIL "rc=$RC $OUT"
+as ledger-reader s3api get-object --bucket erasure-ledger --key ledger/e1 /tmp/x; [ $RC = 0 ] && record G "ledger reader: GET of an existing entry -> 200" PASS ok || record G "ledger reader: GET of an existing entry" FAIL "$OUT"
+as ledger-reader s3api list-objects-v2 --bucket erasure-ledger; { [ $RC = 0 ] && echo "$OUT" | grep -q 'ledger/e1'; } && record G "ledger reader: list works" PASS ok || record G "ledger reader: list works" FAIL "$OUT"
+as ledger-reader s3api head-object --bucket pam-recordings --key s/explicit; denied && record G "ledger reader: refused on pam-recordings (existing key)" PASS ok || record G "ledger reader: refused on pam-recordings" FAIL "$OUT"
+as ledger-reader s3api head-object --bucket audit-export --key export/o1; denied && record G "ledger reader: refused on audit-export (existing key)" PASS ok || record G "ledger reader: refused on audit-export" FAIL "$OUT"
+as ledger-reader s3api list-objects-v2 --bucket audit-export; denied && record G "ledger reader: list refused on audit-export" PASS ok || record G "ledger reader: list refused on audit-export" FAIL "$OUT"
+as ledger-reader s3api list-objects-v2 --bucket pam-recordings; denied && record G "ledger reader: list refused on pam-recordings" PASS ok || record G "ledger reader: list refused on pam-recordings" FAIL "$OUT"
+as ledger-reader s3api put-object --bucket erasure-ledger --key ledger/w --body /etc/hostname; denied && record G "ledger reader cannot write" PASS ok || record G "ledger reader cannot write" FAIL "$OUT"
+as verifier s3api head-object --bucket erasure-ledger --key ledger/e1; denied && record G "the audit verifier is refused on erasure-ledger" PASS ok || record G "the audit verifier is refused on erasure-ledger" FAIL "$OUT"
+rc_root() { K -n $NS exec -c rustfs rustfs-0 -- sh -c 'RC_HOST_s="http://$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY@127.0.0.1:9000" RC_CONFIG_DIR=/tmp/rc /usr/bin/rc "$@"' rc "$@" 2>&1; }
+if [ -n "$LVID" ]; then
+  o=$(rc_root rm "s/erasure-ledger/ledger/e1" --version-id "$LVID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record G "root cannot delete a locked ledger entry" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-120)" || record G "root cannot delete a locked ledger entry" FAIL "$o"
+  as ledger-reader s3api get-object --bucket erasure-ledger --key ledger/e1 /tmp/x; [ $RC = 0 ] && record G "the ledger entry is still there after the delete attempt" PASS ok || record G "the ledger entry is still there" FAIL "$OUT"
+else record G "root delete attempt on a ledger entry" INSTR "no version id was recorded"; fi
+
 # ---------------------------------------------------------------- L: the identity matrix and the locks
 sec "L: identity matrix, Object Lock, checksums, the root key"
 VID=$(K -n $NS_B exec c-copier -- aws s3api list-object-versions --bucket pam-recordings --prefix s/explicit --query 'Versions[0].VersionId' --output text 2>/dev/null)
@@ -428,7 +471,7 @@ expect L "the root Secret is referenced only by the store pods and the bootstrap
 bs=$(K -n $NS get pod -l app.kubernetes.io/component=bootstrap -o json | jq -r '.items[0].spec | [(.containers[] | select(.name=="reconcile") | .volumeMounts[].mountPath), (.initContainers[]? | select(.name=="identity-secrets") | (.env // [] | map(.name) | join(",")))] | join(" ")' 2>/dev/null)
 expect L "the bootstrap's root-key container has no API token mounted" $(echo "$bs" | grep -q serviceaccount && echo 0 || echo 1) "$bs"
 o=$(K get secrets -A -o json | jq -r '.items[] | select(.data.AWS_SECRET_ACCESS_KEY != null) | .metadata.namespace + "/" + .metadata.name' | sort | tr '\n' ' ')
-expect L "S3 identity Secrets exist only in the declared namespaces" $([ "$o" = "$NS_A/holder-s3 $NS_A/reader-s3 $NS_A/recorder-s3 $NS_B/copier-s3 $NS_B/scoped-s3 $NS_B/verifier-s3 $NS_B/writer-s3 " ] && echo 1 || echo 0) "$o"
+expect L "S3 identity Secrets exist only in the declared namespaces" $([ "$o" = "$NS_A/holder-s3 $NS_A/reader-s3 $NS_A/recorder-s3 $NS_B/copier-s3 $NS_B/ledger-reader-s3 $NS_B/ledger-writer-s3 $NS_B/scoped-s3 $NS_B/verifier-s3 $NS_B/writer-s3 " ] && echo 1 || echo 0) "$o"
 
 # ---------------------------------------------------------------- N: NetworkPolicy
 sec "N: NetworkPolicy"
@@ -460,7 +503,7 @@ r=$(nc_from_store "$(K -n $NS_A get pod np-client -o jsonpath='{.status.podIP}')
 # ---------------------------------------------------------------- B: bootstrap idempotence
 sec "B: the bootstrap is idempotent"
 snap() { # a deterministic text snapshot of what the bootstrap manages
-  { for b in pam-recordings audit-export; do echo "lock $b: $(rc_root bucket lock info s/$b --json | tr -d ' \n' | grep -o '"object_lock_enabled":[a-z]*,.*"default_retention":{[^}]*}[^}]*}')"; echo "enc $b: $(rc_root bucket encryption info s/$b | tr '\n' ' ')"; done
+  { for b in pam-recordings audit-export erasure-ledger; do echo "lock $b: $(rc_root bucket lock info s/$b --json | tr -d ' \n' | grep -o '"object_lock_enabled":[a-z]*,.*"default_retention":{[^}]*}[^}]*}')"; echo "enc $b: $(rc_root bucket encryption info s/$b | tr '\n' ' ')"; done
     echo "policies: $(rc_root admin policy list s | sort | tr '\n' ' ')"
     for id in $IDS; do echo "pol-$id: $(rc_root admin policy info s pol-$id | tr -d ' \n' | sed 's/"update_date":"[^"]*"//')"; done
     echo "users: $(rc_root admin user list s | sort | tr '\n' ' ')"
@@ -497,7 +540,7 @@ done
 '
 pat_input() { { K -n $NS get secret rustfs-root -o jsonpath='{.data.RUSTFS_SECRET_KEY}' | base64 -d; echo
   for ns_id in $ALLID; do K -n "${ns_id%/*}" get secret "${ns_id#*/}-s3" -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d; echo; done; }; }
-patcount=$(pat_input | grep -c .); [ "$patcount" = 8 ] && record X "8 secret values to look for (root + 7 identities)" PASS "$patcount" || record X "8 secret values to look for" INSTR "got $patcount"
+patcount=$(pat_input | grep -c .); [ "$patcount" = 10 ] && record X "10 secret values to look for (root + 9 identities)" PASS "$patcount" || record X "10 secret values to look for" INSTR "got $patcount"
 got_both=0
 for attempt in 1 2 3; do
   K -n $NS delete job xscan-$attempt --ignore-not-found >/dev/null 2>&1

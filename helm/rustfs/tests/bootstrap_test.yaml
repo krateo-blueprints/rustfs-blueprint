@@ -118,12 +118,12 @@ tests:
       identities:
         - name: appender
           secret: {name: appender-s3, namespace: ns1}
-          statements: [{actions: [s3:PutObject], objects: [{bucket: store-three}]}]
+          statements: [{actions: [s3:PutObject, s3:PutObjectRetention], objects: [{bucket: store-three}]}]
         - name: auditor
           secret: {name: auditor-s3, namespace: ns2}
           statements:
-            - {actions: [s3:GetObject], objects: [{bucket: store-one}, {bucket: store-two}, {bucket: store-three}]}
-            - {actions: [s3:ListBucket], buckets: [{bucket: store-one}]}
+            - {actions: [s3:GetObject], objects: [{bucket: store-three}]}
+            - {actions: [s3:ListBucket], buckets: [{bucket: store-three}]}
     asserts:
       - equal: {path: 'data["buckets.tsv"]', value: "store-one compliance 730 days store-key\nstore-two compliance 730 days store-key\nstore-three governance 7 years ledger-key\n"}
       - equal: {path: 'data["identities.tsv"]', value: "appender appender-s3 ns1\nauditor auditor-s3 ns2\n"}
