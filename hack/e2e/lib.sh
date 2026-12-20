@@ -8,8 +8,9 @@ scrub() { sed -E 's/(hvs|hvb|hvr)\.[A-Za-z0-9_-]{20,}/<token>/g; s/(^|[^A-Za-z0-
 log() { echo "[e2e $(date -u +%T)] $*" | scrub | tee -a "$LOG"; }
 sec() { log; log "=== $*"; }
 record() { # CHECK NAME VERDICT detail
-  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$RESULTS"
-  log "  [$3] $1 / $2 :: $(printf '%s' "$4" | tr '\n' ' ' | cut -c1-240)"
+  local d; d=$(printf '%s' "$4" | tr '\n\t' '  ')
+  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$d" >> "$RESULTS"
+  log "  [$3] $1 / $2 :: $(printf '%s' "$d" | cut -c1-240)"
 }
 # expect CHECK NAME ok(0/1) detail
 expect() { if [ "$3" = 1 ]; then record "$1" "$2" PASS "$4"; else record "$1" "$2" FAIL "$4"; fi; }

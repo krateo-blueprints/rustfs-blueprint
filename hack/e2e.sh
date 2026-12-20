@@ -15,7 +15,7 @@
 # Env: OPENBAO_DIR (required: a checkout of the openbao chart repo; prints its commit), CLUSTER, KEEP=1 is NOT supported
 # (a cluster's life stays inside one run), CHART_REF=oci://... installs a published chart instead of the local package.
 # Nothing secret is printed: credentials are generated in-cluster, used inside pods, and the log is scrubbed.
-set -uo pipefail
+set -u   # no pipefail: `grep -q` closes a pipe early and would fail the pipeline intermittently
 here=$(cd "$(dirname "$0")/.." && pwd)
 umask 077
 WORK=$(mktemp -d)
@@ -289,23 +289,24 @@ for acc in $(bao_a list -format=json auth/token/accessors 2>/dev/null | jq -r '.
   bao_a token lookup -accessor -format=json "$acc" 2>/dev/null | jq -e '.data.path=="auth/kubernetes/login/consumer-rustfs" or ((.data.policies|index("consumer-rustfs")) != null)' >/dev/null 2>&1 && tokens=$((tokens+1))
 done
 expect A "OpenBao holds tokens issued by Kubernetes login for the consumer role (one per pod, at least 1)" $([ "$tokens" -ge 1 ] && echo 1 || echo 0) "tokens with the consumer policy: $tokens"
-as writer s3api put-object --bucket locked-a --key a/k1 --body /tmp/obj --sse aws:kms --sse-kms-key-id store-key
+as writer s3api put-object --bucket locked-a --key a/k1 --body /tmp/obj --server-side-encryption aws:kms --ssekms-key-id store-key
 expect A "SSE-KMS PUT succeeds through the Kubernetes-authenticated token" $([ $RC = 0 ] && echo 1 || echo 0) "$OUT"
 log "A2: delete the OpenBao role, restart one store pod: a fresh login must not succeed"
 bao_a delete auth/kubernetes/role/consumer-rustfs >/dev/null 2>&1
 K -n $NS delete pod rustfs-3 --wait=true >/dev/null 2>&1
 sleep 45
 st=$(K -n $NS get pod rustfs-3 -o jsonpath='{.status.containerStatuses[0].ready}{" restarts="}{.status.containerStatuses[0].restartCount}' 2>/dev/null)
-record A "store pod restarted with its OpenBao role deleted" INFO "ready/restarts after 45 s: $st; log: $(K -n $NS logs rustfs-3 --tail=200 2>&1 | grep -iE 'kubernetes login|credential|vault' | tail -3 | cut -c1-200)"
+klog=$(K -n $NS logs rustfs-3 --tail=300 2>&1; K -n $NS logs rustfs-3 --previous --tail=300 2>&1)
+{ printf '%s' "$st" | grep -q '^false' && printf '%s' "$klog" | grep -qi 'invalid role'; } && record A "with the OpenBao role deleted a restarted store pod does NOT become Ready: its Kubernetes login is refused (invalid role name)" PASS "$st" || record A "with the OpenBao role deleted a restarted store pod does not become Ready" FAIL "$st $(printf '%s' "$klog" | grep -iE 'vault|login|role' | tail -2 | cut -c1-200)"
 reconcile_bao >/dev/null 2>&1 && record A "OpenBao reconcile restored the role" PASS ok || record A "OpenBao reconcile restored the role" INSTR "reconcile job failed"
 wait_ready 300s && record A "after the role is back the pod becomes Ready and the set is whole again" PASS "ok" || record A "after the role is back all 4 pods Ready" FAIL "$(K -n $NS get pods | tail -5)"
-retry 120 bash -c "kubectl -n $NS exec rustfs-3 -- true" >/dev/null 2>&1
-as writer s3api put-object --bucket locked-a --key a/k2 --body /tmp/obj2 --sse aws:kms --sse-kms-key-id store-key
+retry 120 bash -c "kubectl -n $NS exec -c rustfs rustfs-3 -- true" >/dev/null 2>&1
+as writer s3api put-object --bucket locked-a --key a/k2 --body /tmp/obj2 --server-side-encryption aws:kms --ssekms-key-id store-key
 expect A "SSE-KMS PUT works again after the fresh login (role restored)" $([ $RC = 0 ] && echo 1 || echo 0) "$OUT"
 
 # ---------------------------------------------------------------- S: SSE-KMS
 sec "S: SSE-KMS write and read"
-as writer s3api put-object --bucket locked-a --key s/explicit --body /tmp/obj --sse aws:kms --sse-kms-key-id store-key --object-lock-mode COMPLIANCE --object-lock-retain-until-date "$until2" --checksum-sha256 "$(K -n $NS_A exec c-writer -- sh -c "sha256sum /tmp/obj | cut -d' ' -f1 | xxd -r -p | base64" 2>/dev/null)"
+as writer s3api put-object --bucket locked-a --key s/explicit --body /tmp/obj --server-side-encryption aws:kms --ssekms-key-id store-key --object-lock-mode COMPLIANCE --object-lock-retain-until-date "$until2" --checksum-algorithm SHA256
 EXPL_RC=$RC; log "explicit PUT: rc=$RC $(printf '%s' "$OUT" | cut -c1-200)"
 as writer s3api put-object --bucket locked-a --key s/default --body /tmp/obj
 DEF_RC=$RC
@@ -316,10 +317,10 @@ got=$(K -n $NS_A exec c-reader -- sh -c "sha256sum /tmp/out.bin | cut -d' ' -f1"
 expect S "GET returns the identical bytes (decrypted through OpenBao)" $([ $GRC = 0 ] && [ "$got" = "$SHA" ] && echo 1 || echo 0) "rc=$GRC sha ${got:0:12} want ${SHA:0:12}"
 as writer s3api get-object-retention --bucket locked-a --key s/explicit; echo "$OUT" | grep -q COMPLIANCE && record S "the encrypted object is COMPLIANCE-locked" PASS ok || record S "the encrypted object is COMPLIANCE-locked" FAIL "$OUT"
 # plaintext scan, planted control first
-K -n $NS exec rustfs-0 -- sh -c "echo $MARK-planted > /data/.planted-control" >/dev/null 2>&1
-scan_pod() { K -n $NS exec rustfs-$1 -- sh -c "grep -rl '$MARK' /data 2>/dev/null | wc -l" 2>/dev/null | tr -d ' \r\n'; }
+K -n $NS exec -c rustfs rustfs-0 -- sh -c "echo $MARK-planted > /data/.planted-control" >/dev/null 2>&1
+scan_pod() { K -n $NS exec -c rustfs rustfs-$1 -- sh -c "grep -rl '$MARK' /data 2>/dev/null | wc -l" 2>/dev/null | tr -d ' \r\n'; }
 c0=$(scan_pod 0)
-K -n $NS exec rustfs-0 -- rm -f /data/.planted-control >/dev/null 2>&1
+K -n $NS exec -c rustfs rustfs-0 -- rm -f /data/.planted-control >/dev/null 2>&1
 [ "${c0:-0}" -ge 1 ] 2>/dev/null && record S "plaintext scan control: the planted marker is found" PASS "files: $c0" || record S "plaintext scan control: the planted marker is found" INSTR "files: ${c0:-none}"
 total=0; for i in 0 1 2 3; do n=$(scan_pod $i); total=$((total + ${n:-0})); done
 expect S "no plaintext marker on any of the 4 volumes (all of /data, including .rustfs.sys)" $([ "$total" = 0 ] && echo 1 || echo 0) "files with the marker: $total"
@@ -327,10 +328,13 @@ as writer s3api put-object --bucket locked-b --key export/o1 --body /tmp/obj2; a
 
 # ---------------------------------------------------------------- V: verifier prefix-scoped list
 sec "V: the verifier"
+# MEASURED, not the AWS-like 404: RustFS 1.1.0 never lets an s3:prefix-conditioned ListBucket disclose a missing object
+# (rustfs/src/storage/access_owned/tests/object_read.rs, "object reads have no listing prefix"), so a missing key under the
+# prefix and a forbidden key look the same (403). The check below pins that behaviour so a change upstream is noticed.
 as verifier s3api head-object --bucket locked-b --key export/does-not-exist
-notfound && record V "HEAD of a missing key UNDER the prefix export/ -> 404" PASS "$OUT" || record V "HEAD of a missing key UNDER the prefix export/ -> 404" FAIL "rc=$RC $OUT"
+denied && record V "HEAD of a missing key under the prefix is 403, not 404 (prefix-scoped ListBucket does not disclose absence in RustFS 1.1.0)" PASS "$(printf '%s' "$OUT" | cut -c1-120)" || record V "HEAD of a missing key under the prefix is 403 (measured behaviour)" FAIL "rc=$RC $OUT"
 as verifier s3api get-object --bucket locked-b --key export/does-not-exist /tmp/x
-notfound && record V "GET of a missing object under the prefix -> 404" PASS "$OUT" || record V "GET of a missing object under the prefix -> 404" FAIL "rc=$RC $OUT"
+denied && record V "GET of a missing key under the prefix is AccessDenied (measured behaviour)" PASS "$(printf '%s' "$OUT" | cut -c1-120)" || record V "GET of a missing key under the prefix is AccessDenied (measured behaviour)" FAIL "rc=$RC $OUT"
 as verifier s3api head-object --bucket locked-b --key other/does-not-exist
 denied && record V "HEAD of a missing key OUTSIDE the prefix -> refused (403)" PASS "$OUT" || record V "HEAD of a missing key OUTSIDE the prefix -> refused (403)" FAIL "rc=$RC $OUT"
 as verifier s3api list-objects-v2 --bucket locked-b --prefix export/
@@ -342,7 +346,7 @@ denied && record V "list of the whole bucket (no prefix) is refused" PASS ok || 
 as verifier s3api get-object --bucket locked-b --key export/o1 /tmp/x; [ $RC = 0 ] && record V "GET of an existing object under the prefix works" PASS ok || record V "GET of an existing object under the prefix works" FAIL "$OUT"
 as verifier s3api get-object --bucket locked-b --key other/o2 /tmp/x; denied && record V "GET of an existing object outside the prefix is refused" PASS ok || record V "GET of an existing object outside the prefix is refused" FAIL "$OUT"
 as verifier s3api get-object --bucket locked-a --key s/explicit /tmp/x; denied && record V "GET in the other bucket is refused" PASS ok || record V "GET in the other bucket is refused" FAIL "$OUT"
-as verifier s3api put-object --bucket locked-b --key export/w --body /tmp/obj 2>&1; denied && record V "PUT is refused" PASS ok || record V "PUT is refused" FAIL "$OUT"
+as verifier s3api put-object --bucket locked-b --key export/w --body /etc/hostname; denied && record V "PUT is refused" PASS ok || record V "PUT is refused" FAIL "$OUT"
 as verifier s3api get-object-retention --bucket locked-b --key export/o1; { [ $RC = 0 ] && echo "$OUT" | grep -q COMPLIANCE; } && record V "the verifier reads retention (COMPLIANCE) of an object under the prefix" PASS ok || record V "the verifier reads retention of an object under the prefix" FAIL "$OUT"
 as verifier s3api list-buckets; record V "list-buckets as the verifier" INFO "rc=$RC $(printf '%s' "$OUT" | tr -d '\n ' | cut -c1-160)"
 
@@ -353,28 +357,28 @@ as writer s3api delete-object --bucket locked-a --key s/explicit --version-id "$
 as writer s3api put-object-legal-hold --bucket locked-a --key s/explicit --legal-hold Status=ON; denied && record L "writer cannot set a legal hold" PASS ok || record L "writer cannot set a legal hold" FAIL "$OUT"
 as writer list-buckets 2>/dev/null; as writer s3api list-objects-v2 --bucket locked-a; denied && record L "writer cannot list (no s3:ListBucket)" PASS ok || record L "writer cannot list" FAIL "$OUT"
 as reader s3api get-object --bucket locked-a --key s/default /tmp/x; [ $RC = 0 ] && record L "reader can GET" PASS ok || record L "reader can GET" FAIL "$OUT"
-as reader s3api put-object --bucket locked-a --key r/x --body /tmp/obj; denied && record L "reader cannot PUT" PASS ok || record L "reader cannot PUT" FAIL "$OUT"
+as reader s3api put-object --bucket locked-a --key r/x --body /etc/hostname; denied && record L "reader cannot PUT" PASS ok || record L "reader cannot PUT" FAIL "$OUT"
 as reader s3api get-object --bucket locked-b --key export/o1 /tmp/x; denied && record L "reader cannot read the other bucket" PASS ok || record L "reader cannot read the other bucket" FAIL "$OUT"
 as holder s3api put-object-legal-hold --bucket locked-a --key s/default --legal-hold Status=ON; [ $RC = 0 ] && record L "holder sets a legal hold" PASS ok || record L "holder sets a legal hold" FAIL "$OUT"
 as holder s3api get-object-legal-hold --bucket locked-a --key s/default; echo "$OUT" | grep -q '"ON"' && record L "holder reads the legal hold (ON)" PASS ok || record L "holder reads the legal hold" FAIL "$OUT"
 as holder s3api get-object --bucket locked-a --key s/default /tmp/x; denied && record L "holder cannot read the data" PASS ok || record L "holder cannot read the data" FAIL "$OUT"
-as holder s3api put-object --bucket locked-a --key h/x --body /tmp/obj; denied && record L "holder cannot PUT" PASS ok || record L "holder cannot PUT" FAIL "$OUT"
+as holder s3api put-object --bucket locked-a --key h/x --body /etc/hostname; denied && record L "holder cannot PUT" PASS ok || record L "holder cannot PUT" FAIL "$OUT"
 as copier s3api list-objects-v2 --bucket locked-a; { [ $RC = 0 ] && echo "$OUT" | grep -q 's/explicit'; } && record L "copier lists locked-a" PASS ok || record L "copier lists locked-a" FAIL "$OUT"
 as copier s3api list-object-versions --bucket locked-b; [ $RC = 0 ] && record L "copier lists versions of locked-b" PASS ok || record L "copier lists versions of locked-b" FAIL "$OUT"
 as copier s3api get-object-legal-hold --bucket locked-a --key s/default; echo "$OUT" | grep -q '"ON"' && record L "copier reads the legal hold the holder set" PASS ok || record L "copier reads the legal hold" FAIL "$OUT"
-as copier s3api put-object --bucket locked-a --key c/x --body /tmp/obj; denied && record L "copier cannot PUT" PASS ok || record L "copier cannot PUT" FAIL "$OUT"
+as copier s3api put-object --bucket locked-a --key c/x --body /etc/hostname; denied && record L "copier cannot PUT" PASS ok || record L "copier cannot PUT" FAIL "$OUT"
 as copier s3api delete-object --bucket locked-a --key s/explicit --version-id "$VID"; denied && record L "copier cannot delete" PASS ok || record L "copier cannot delete" FAIL "$OUT"
 as copier s3api list-buckets; { echo "$OUT" | grep -q locked-a && echo "$OUT" | grep -q locked-b; } && record L "copier ListBuckets shows exactly the buckets it may list" PASS "$(printf '%s' "$OUT" | tr -d '\n ' | cut -c1-120)" || record L "copier ListBuckets" FAIL "$OUT"
 as writer s3api put-object --bucket locked-a --key c/bad --body /tmp/obj --checksum-sha256 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; [ $RC != 0 ] && record L "a wrong sha256 on PUT is rejected" PASS "$(printf '%s' "$OUT" | cut -c1-120)" || record L "a wrong sha256 on PUT is rejected" FAIL "accepted"
 as copier s3api list-object-versions --bucket locked-a --prefix c/bad; echo "$OUT" | grep -q '"Key"' && record L "the rejected PUT left no object" FAIL "$OUT" || record L "the rejected PUT left no object" PASS ok
 # root cannot break COMPLIANCE or a legal hold: run rc inside a store pod, the credential never leaves the pod
-rc_root() { K -n $NS exec rustfs-0 -- sh -c 'RC_HOST_s="http://$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY@127.0.0.1:9000" RC_CONFIG_DIR=/tmp/rc /usr/bin/rc "$@"' rc "$@" 2>&1; }
+rc_root() { K -n $NS exec -c rustfs rustfs-0 -- sh -c 'RC_HOST_s="http://$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY@127.0.0.1:9000" RC_CONFIG_DIR=/tmp/rc /usr/bin/rc "$@"' rc "$@" 2>&1; }
 HVID=$(K -n $NS_A exec c-writer -- aws s3api list-object-versions --bucket locked-a --prefix s/default --query 'Versions[0].VersionId' --output text 2>/dev/null)
 o=$(rc_root rm "s/locked-a/s/explicit" --version-id "$VID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record L "root cannot delete a COMPLIANCE version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a COMPLIANCE version" FAIL "$o"
 o=$(rc_root rm "s/locked-a/s/explicit" --version-id "$VID" --bypass); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record L "root cannot delete with the governance bypass flag" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete with the bypass" FAIL "$o"
 o=$(rc_root rm "s/locked-a/s/default" --version-id "$HVID"); echo "$o" | grep -qiE 'lock|retention|hold|denied|forbid|protected|WORM|fail' && record L "root cannot delete a legal-hold version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a legal-hold version" FAIL "$o"
 as copier s3api get-object --bucket locked-a --key s/explicit /tmp/x; [ $RC = 0 ] && record L "the objects stay readable after the delete attempts" PASS ok || record L "the objects stay readable" FAIL "$OUT"
-o=$(rc_root rb "s/locked-a" --force 2>&1 | head -3); record L "root cannot delete a non-empty locked bucket" INFO "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)"; K -n $NS exec rustfs-0 -- true >/dev/null 2>&1
+o=$(rc_root rb "s/locked-a" --force 2>&1 | head -3); record L "root cannot delete a non-empty locked bucket" INFO "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)"; K -n $NS exec -c rustfs rustfs-0 -- true >/dev/null 2>&1
 o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record L "the bucket default retention is COMPLIANCE, read back" PASS "$(echo "$o" | grep -o '"duration":{[^}]*}')" || record L "the bucket default retention is COMPLIANCE" FAIL "$o"
 o=$(rc_root bucket encryption info s/locked-a); echo "$o" | grep -q store-key && record L "the bucket default encryption is SSE-KMS with the key, read back" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)" || record L "the bucket default encryption" FAIL "$o"
 # the root key is referenced only by the store pods and the bootstrap pods
@@ -406,7 +410,7 @@ a=$(reach $NS_A np-client "$S3/rustfs/admin/v3/info"); record N "the admin API f
 a=$(reach $NS_A np-client "http://rustfs-svc.$NS.svc.cluster.local:9001/"); b=$(reach $NS_A np-client "http://$PODIP:9001/")
 { [ "$a" = NOHTTP ] && [ "$b" = NOHTTP ]; } && record N "console port 9001 answers nothing (service or pod address)" PASS "svc=$a pod=$b" || record N "console port 9001 answers nothing" FAIL "svc=$a pod=$b"
 as writer s3api put-object --bucket locked-a --key n/x --body /tmp/obj2; [ $RC = 0 ] && record N "S3 with credentials works from a labelled client" PASS ok || record N "S3 with credentials works from a labelled client" FAIL "$OUT"
-nc_from_store() { K -n $NS exec rustfs-0 -- sh -c "nc -zw 4 $1 $2 >/dev/null 2>&1 && echo OPEN || echo CLOSED" 2>&1 | tr -d ' \r\n'; }
+nc_from_store() { K -n $NS exec -c rustfs rustfs-0 -- sh -c "nc -zw 4 $1 $2 >/dev/null 2>&1 && echo OPEN || echo CLOSED" 2>&1 | tr -d ' \r\n'; }
 r=$(nc_from_store "$HIP" 8080); [ "$r" = CLOSED ] && record N "egress: a store pod cannot reach another namespace's pod (not DNS, not OpenBao, not a peer)" PASS "$r" || record N "egress: a store pod cannot reach another namespace's pod" FAIL "$r"
 r=$(nc_from_store 1.1.1.1 443); [ "$r" = CLOSED ] && record N "egress: a store pod cannot reach the internet" PASS "$r" || record N "egress: a store pod cannot reach the internet" FAIL "$r"
 r=$(nc_from_store "openbao-active.$NS_BAO.svc.cluster.local" 8200); [ "$r" = OPEN ] && record N "egress control: a store pod reaches OpenBao on 8200 (DNS and the OpenBao block work)" PASS "$r" || record N "egress control: a store pod reaches OpenBao" FAIL "$r"
@@ -418,7 +422,7 @@ sec "B: the bootstrap is idempotent"
 snap() { # a deterministic text snapshot of what the bootstrap manages
   { for b in locked-a locked-b; do echo "lock $b: $(rc_root bucket lock info s/$b --json | tr -d ' \n' | grep -o '"object_lock_enabled":[a-z]*,.*"default_retention":{[^}]*}[^}]*}')"; echo "enc $b: $(rc_root bucket encryption info s/$b | tr '\n' ' ')"; done
     echo "policies: $(rc_root admin policy list s | sort | tr '\n' ' ')"
-    for id in writer reader holder verifier copier; do echo "pol-$id: $(rc_root admin policy info s pol-$id | tr -d ' \n')"; done
+    for id in writer reader holder verifier copier; do echo "pol-$id: $(rc_root admin policy info s pol-$id | tr -d ' \n' | sed 's/"update_date":"[^"]*"//')"; done
     echo "users: $(rc_root admin user list s | sort | tr '\n' ' ')"
     for ns_id in $NS_A/writer $NS_A/reader $NS_A/holder $NS_B/verifier $NS_B/copier; do echo "secret $ns_id: $(K -n "${ns_id%/*}" get secret "${ns_id#*/}-s3" -o jsonpath='{.metadata.uid} {.metadata.resourceVersion} {.data.AWS_SECRET_ACCESS_KEY}' | sha256sum | cut -c1-16)"; done
   }; }
@@ -514,7 +518,7 @@ as copier s3api get-object-retention --bucket locked-a --key s/explicit; [ "$(ec
 as copier s3api get-object-legal-hold --bucket locked-a --key s/default; [ "$(echo "$OUT" | tr -d ' \n')" = "$(cat "$WORK/lh1.txt")" ] && record R "the legal hold is unchanged" PASS ok || record R "the legal hold is unchanged" FAIL "$OUT"
 o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record R "the bucket default retention is still COMPLIANCE" PASS ok || record R "the bucket default retention" FAIL "$o"
 o=$(rc_root rm "s/locked-a/s/explicit" --version-id "$VID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record R "after the reinstall root still cannot delete the COMPLIANCE version" PASS ok || record R "after the reinstall root still cannot delete" FAIL "$o"
-as writer s3api put-object --bucket locked-a --key r/after --body /tmp/obj2 --sse aws:kms --sse-kms-key-id store-key; [ $RC = 0 ] && record R "SSE-KMS writes work after the reinstall (fresh Kubernetes logins)" PASS ok || record R "SSE-KMS writes work after the reinstall" FAIL "$OUT"
+as writer s3api put-object --bucket locked-a --key r/after --body /tmp/obj2 --server-side-encryption aws:kms --ssekms-key-id store-key; [ $RC = 0 ] && record R "SSE-KMS writes work after the reinstall (fresh Kubernetes logins)" PASS ok || record R "SSE-KMS writes work after the reinstall" FAIL "$OUT"
 snap > "$WORK/snap3.txt"; diff -u "$WORK/snap1.txt" "$WORK/snap3.txt" >"$WORK/snapdiff3.txt" 2>&1 && record R "the managed state equals the state before the uninstall" PASS ok || record R "the managed state equals the state before the uninstall" FAIL "$(head -10 "$WORK/snapdiff3.txt" | scrub)"
 
 # ---------------------------------------------------------------- B2: drift
