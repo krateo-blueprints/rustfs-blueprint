@@ -147,6 +147,46 @@
             "type": "string",
             "pattern": "^[a-z][a-z0-9-]{2,30}$"
           },
+          "client": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "description": "The pods that use this identity: an S3 ingress peer added to the NetworkPolicy (in addition to networkPolicy.ingress.from).",
+            "properties": {
+              "namespaceSelector": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "description": "Namespaces of the client.",
+                "properties": {
+                  "matchLabels": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "Labels to match. At least one: an empty selector is refused."
+                  }
+                }
+              },
+              "podSelector": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "description": "Pods of the client.",
+                "properties": {
+                  "matchLabels": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "Labels to match. At least one: an empty selector is refused."
+                  }
+                }
+              }
+            }
+          },
           "secret": {
             "type": "object",
             "additionalProperties": false,

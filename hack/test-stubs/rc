@@ -1,0 +1,24 @@
+#!/bin/sh
+# A stand-in for the rc CLI that keeps its state in $STATE and prints the JSON shapes measured against rc 0.1.38.
+echo "$*" >> "$STATE/calls"
+case "$1 $2 $3" in
+  "bucket create "*) exit 0;;
+  "bucket lock info")
+    if [ -s "$STATE/mode" ]; then
+      dr=$(printf '{"mode":"%s","duration":{"unit":"%s","value":%s}}' "$(cat "$STATE/mode")" "$(cat "$STATE/unit")" "$(cat "$STATE/val")")
+    else dr=null; fi
+    printf '{\n  "schema_version": 3,\n  "type": "locks",\n  "status": "success",\n  "data": {\n    "items": [\n      {\n        "bucket": "b",\n        "object_lock_enabled": true,\n        "retention": null,\n        "default_retention": %s\n      }\n    ]\n  }\n}\n' "$dr";;
+  "bucket lock set")
+    shift 3; while [ $# -gt 0 ]; do case "$1" in
+      --mode) printf '%s' "$2" > "$STATE/mode"; shift;;
+      --days) printf days > "$STATE/unit"; printf '%s' "$2" > "$STATE/val"; shift;;
+      --years) printf years > "$STATE/unit"; printf '%s' "$2" > "$STATE/val"; shift;;
+    esac; shift; done;;
+  "bucket encryption info")
+    if [ -s "$STATE/enckey" ]; then printf '{\n  "bucket": "b",\n  "status": "Configured",\n  "mode": "SSE-KMS",\n  "kms_key_id": "%s"\n}\n' "$(cat "$STATE/enckey")"
+    else printf '{\n  "bucket": "b",\n  "status": "Not configured"\n}\n'; fi;;
+  "bucket encryption set")
+    shift 3; while [ $# -gt 0 ]; do case "$1" in --key-id) printf '%s' "$2" > "$STATE/enckey"; shift;; esac; shift; done;;
+  "admin user list"|"admin policy create"|"admin policy attach") exit 0;;
+  *) echo "stub rc: unexpected call: $*" >&2; exit 64;;
+esac

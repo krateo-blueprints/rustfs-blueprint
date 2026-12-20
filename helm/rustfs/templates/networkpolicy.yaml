@@ -32,6 +32,13 @@ spec:
         -
           {{- toYaml (pick . "namespaceSelector" "podSelector") | nindent 10 }}
         {{- end }}
+        # the client pods each identity declares (identities[].client)
+        {{- range .Values.identities }}
+        {{- if .client }}
+        -
+          {{- toYaml (pick .client "namespaceSelector" "podSelector") | nindent 10 }}
+        {{- end }}
+        {{- end }}
       ports:
         - {protocol: TCP, port: 9000}
   egress:

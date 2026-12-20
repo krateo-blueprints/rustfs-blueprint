@@ -108,3 +108,30 @@ tests:
     template: templates/root-secret-job.yaml
     asserts:
       - notEqual: {path: kind, value: Secret}
+  - it: takes any number of buckets and identities as a list, with names that belong only to the values (three buckets here)
+    template: templates/bootstrap-config.yaml
+    set:
+      buckets:
+        - {name: store-one, objectLock: {mode: COMPLIANCE, days: 730}}
+        - {name: store-two, objectLock: {mode: COMPLIANCE, days: 730}}
+        - {name: store-three, objectLock: {mode: GOVERNANCE, years: 7}, encryption: {keyId: ledger-key}}
+      identities:
+        - name: appender
+          secret: {name: appender-s3, namespace: ns1}
+          statements: [{actions: [s3:PutObject], objects: [{bucket: store-three}]}]
+        - name: auditor
+          secret: {name: auditor-s3, namespace: ns2}
+          statements:
+            - {actions: [s3:GetObject], objects: [{bucket: store-one}, {bucket: store-two}, {bucket: store-three}]}
+            - {actions: [s3:ListBucket], buckets: [{bucket: store-one}]}
+    asserts:
+      - equal: {path: 'data["buckets.tsv"]', value: "store-one compliance 730 days store-key\nstore-two compliance 730 days store-key\nstore-three governance 7 years ledger-key\n"}
+      - equal: {path: 'data["identities.tsv"]', value: "appender appender-s3 ns1\nauditor auditor-s3 ns2\n"}
+      - matchRegex: {path: 'data["policy-auditor.json"]', pattern: 'store-three/\*'}
+  - it: a bucket template never names a use case (the example names live in values only)
+    template: templates/bootstrap-config.yaml
+    set:
+      buckets: [{name: x-bucket, objectLock: {mode: COMPLIANCE, days: 1}}]
+      identities: []
+    asserts:
+      - notMatchRegex: {path: 'data["reconcile.sh"]', pattern: 'audit|recording|pam|ledger'}

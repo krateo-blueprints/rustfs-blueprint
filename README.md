@@ -26,6 +26,10 @@ rule cannot separate them: the admin API is closed by who may connect (the Netwo
 be granted an admin action; the schema has no such action) and by the root credential never leaving the cluster
 after bootstrap. Nothing here pretends otherwise.
 
+**Missing versus forbidden.** An identity that must tell a missing object from a forbidden one needs an unconditional
+`s3:ListBucket`, so give it a dedicated bucket plus that permission instead of a prefix: with a prefix-conditioned
+listing RustFS 1.1.0 answers 403 for a missing key (see docs/configuration.md).
+
 ## Install
 
 Not installed by hand. It is pinned as a component of the Krateo installer and rendered as a composition by

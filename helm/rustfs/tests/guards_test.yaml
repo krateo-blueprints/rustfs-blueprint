@@ -84,3 +84,10 @@ tests:
         - {name: dup, secret: {name: b, namespace: ns1}, statements: [{actions: [s3:GetObject], objects: [{bucket: b}]}]}
     asserts:
       - failedTemplate: {errorPattern: "declared twice"}
+  - it: refuses RUSTFS_S3_STACK, even empty (RustFS 1.1.0 refuses to start with it)
+    set:
+      rustfs.extraEnv:
+        - {name: RUSTFS_KMS_VAULT_KUBERNETES_ROLE, value: consumer-rustfs}
+        - {name: RUSTFS_S3_STACK, value: ""}
+    asserts:
+      - failedTemplate: {errorPattern: "RUSTFS_S3_STACK must not be set"}

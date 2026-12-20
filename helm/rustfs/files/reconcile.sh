@@ -17,9 +17,11 @@ set -eu
 : "${ENDPOINT_HOST:?}" "${WAIT:?}"
 umask 077
 log() { echo "$(date -u +%FT%TZ) $*"; }
-RC=/usr/bin/rc
-P=/priv
-ROOT_DIR=/root-secret
+RC=${RFBP_RC:-/usr/bin/rc}   # overridable for the unit test (hack/test-reconcile.sh) only
+P=${RFBP_PRIV:-/priv}
+ROOT_DIR=${RFBP_ROOT_DIR:-/root-secret}
+CONFIG=${RFBP_CONFIG:-/config}
+WORK=${RFBP_WORK:-/work}
 mkdir -p "$P/rc"
 ak=$(cat "$ROOT_DIR/RUSTFS_ACCESS_KEY"); sk=$(cat "$ROOT_DIR/RUSTFS_SECRET_KEY")
 case "$ak$sk" in *[!A-Za-z0-9]*|'') log "the root credential has characters this job does not handle"; exit 1;; esac
@@ -97,15 +99,15 @@ while read -r name mode amount unit key; do
       case "$enc" in *"\"kms_key_id\":\"$key\""*) log "bucket $name: default encryption set to SSE-KMS key $key";; *) log "bucket $name: default encryption did not read back as key $key"; fail=1; continue;; esac;;
     *) log "bucket $name: could not read the default encryption"; fail=1; continue;;
   esac
-done < /config/buckets.tsv
+done < "$CONFIG"/buckets.tsv
 
 while read -r name sname sns; do
   [ -n "$name" ] || continue
   log "identity $name"
-  [ -s "/work/$name.sk" ] || { log "identity $name: no secret key handed over by the identity-secrets step"; fail=1; continue; }
-  case "$(cat "/work/$name.sk")" in ''|*[!A-Za-z0-9]*) log "identity $name: the secret key is empty or has characters this job does not handle"; fail=1; continue;; esac
-  "$RC" admin policy create s "pol-$name" "/config/policy-$name.json" >/dev/null 2>&1 || { log "identity $name: policy create failed"; "$RC" admin policy create s "pol-$name" "/config/policy-$name.json" 2>&1 | head -3; fail=1; continue; }
-  { printf '{"secretKey":"'; cat "/work/$name.sk"; printf '","status":"enabled"}'; } > "$P/body.json"
+  [ -s "$WORK/$name.sk" ] || { log "identity $name: no secret key handed over by the identity-secrets step"; fail=1; continue; }
+  case "$(cat "$WORK/$name.sk")" in ''|*[!A-Za-z0-9]*) log "identity $name: the secret key is empty or has characters this job does not handle"; fail=1; continue;; esac
+  "$RC" admin policy create s "pol-$name" "$CONFIG/policy-$name.json" >/dev/null 2>&1 || { log "identity $name: policy create failed"; "$RC" admin policy create s "pol-$name" "$CONFIG/policy-$name.json" 2>&1 | head -3; fail=1; continue; }
+  { printf '{"secretKey":"'; cat "$WORK/$name.sk"; printf '","status":"enabled"}'; } > "$P/body.json"
   code=$(curl -sS -o "$P/out" -w '%{http_code}' -K "$P/root.curl" --aws-sigv4 "$SIGV4" -X PUT \
     -H 'Content-Type: application/json' --data-binary "@$P/body.json" "$ADMIN/add-user?accessKey=$name" 2>"$P/err") || code=000
   rm -f "$P/body.json"
@@ -113,7 +115,7 @@ while read -r name sname sns; do
   rm -f "$P/out" "$P/err"
   "$RC" admin policy attach s "pol-$name" --user "$name" >/dev/null 2>&1 || { log "identity $name: policy attach failed"; "$RC" admin policy attach s "pol-$name" --user "$name" 2>&1 | head -3; fail=1; continue; }
   log "identity $name: user, policy pol-$name and attachment in place"
-done < /config/identities.tsv
+done < "$CONFIG"/identities.tsv
 
 [ "$fail" = 0 ] || { log "reconcile finished with drift or failures (see above)"; exit 1; }
 log "reconcile complete"

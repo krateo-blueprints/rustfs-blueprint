@@ -63,6 +63,9 @@ echo "clean"
 echo "== shell syntax of the scripts"
 for f in "$here"/helm/rustfs/files/*.sh; do sh -n "$f"; done; echo ok
 
+echo "== reconcile.sh raise-only rules against a stub rc, then the same test on mutants with each guard removed (must go red)"
+sh "$here/hack/test-reconcile.sh" || { echo "FAIL: reconcile unit test"; exit 1; }
+sh "$here/hack/test-reconcile-mutants.sh" || { echo "FAIL: a guard mutant survived"; exit 1; }
 echo "== helm unittest"
 helm unittest "$c"
 

@@ -43,6 +43,29 @@ There is no wildcard and no admin action. Object actions need `objects` (`bucket
 `s3:GetObjectVersionRetention` and `s3:GetObjectVersionLegalHold` are not offered: RustFS 1.1.0 rejects them as invalid
 actions, and by-version reads of retention and legal hold work with the unversioned action names.
 
+## Telling "missing" from "forbidden"
+
+An identity that must tell a missing object (404) from a forbidden one (403) needs an UNCONDITIONAL `s3:ListBucket` on the
+bucket. Give it a dedicated bucket instead of a prefix. Measured on RustFS 1.1.0: with `s3:ListBucket` limited by a
+`listPrefix` (an `s3:prefix` condition), HEAD and GET of a missing key under the prefix return 403, because RustFS never
+lets a listing prefix disclose absence (`rustfs/src/storage/access_owned/tests/object_read.rs`, "object reads have no
+listing prefix"). A `listPrefix` is therefore only a listing limit. The e2e asserts both: 404 in the dedicated bucket and
+403 for the prefix-scoped identity.
+
+## Who may connect
+
+`networkPolicy.ingress.from` lists clients for every identity; each identity can also declare its own `client`
+(`namespaceSelector` and/or `podSelector`, ANDed inside one peer), which the NetworkPolicy adds to the S3 ingress.
+
+## Upgrade caveats (RustFS 1.1.0)
+
+- Existing volumes must be writable by UID/GID 10001 (the chart sets fsGroup and runAsUser 10001).
+- The root access key needs at least 3 bytes and the secret key at least 8 at startup (this chart generates 20 and 40).
+- `RUSTFS_S3_STACK` must not be set, not even empty: the render refuses it.
+- The upstream chart marks only STANDALONE PVCs with `helm.sh/resource-policy: keep`. This chart relies on the Retain
+  StorageClass instead: the e2e uninstalls the release and asserts the distributed PVCs (same uids), the PVs, the data and
+  the locks survive and come back identical after a reinstall.
+
 ## Identity Secrets
 
 Each identity gets a Secret with `AWS_ACCESS_KEY_ID` (the identity name), `AWS_SECRET_ACCESS_KEY` and

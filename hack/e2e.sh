@@ -12,7 +12,7 @@
 #   R  helm uninstall keeps the PVCs, the StorageClass, the root key and the identity Secrets; a reinstall sees the
 #      same data, the same locks and the same identities
 # Needs: docker, kind, kubectl, helm, jq, gpg, python3. Local runs go through ~/krateo/heavy.sh (one job per call).
-# Env: OPENBAO_DIR (required: a checkout of the openbao chart repo; prints its commit), CLUSTER, KEEP=1 is NOT supported
+# Env: E2E_HOST_LEASE (path of host-lease.sh: books the host while the run lasts), E2E_LEASE_OWNER, OPENBAO_DIR (required: a checkout of the openbao chart repo; prints its commit), CLUSTER, KEEP=1 is NOT supported
 # (a cluster's life stays inside one run), CHART_REF=oci://... installs a published chart instead of the local package.
 # Nothing secret is printed: credentials are generated in-cluster, used inside pods, and the log is scrubbed.
 set -u   # no pipefail: `grep -q` closes a pipe early and would fail the pipeline intermittently
@@ -30,6 +30,8 @@ CERT_MANAGER_VERSION=${CERT_MANAGER_VERSION:-v1.22.0}
 NS_BAO=bao; NS=store; NS_A=app-a; NS_B=app-b; NS_O=other
 AWSCLI_IMAGE=amazon/aws-cli:2.22.35@sha256:6977c83ae3dc99f28fcf8276b9ea5eec33833cd5be40574b34112e98113ec7a2
 BUSYBOX_IMAGE=busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+IDS="recorder reader holder writer verifier copier scoped"
+ALLID="$NS_A/recorder $NS_A/reader $NS_A/holder $NS_B/writer $NS_B/verifier $NS_B/copier $NS_B/scoped"
 CLUSTER_CREATED=0
 DONE=0
 
@@ -38,6 +40,7 @@ cleanup() {
   trap - EXIT
   if [ $rc != 0 ] && [ -f "$KUBECONFIG" ] && [ "${DIAGGED:-0}" != 1 ]; then diag "abort exit $rc"; fi
   summary $rc
+  [ "${LEASED:-0}" = 1 ] && "$E2E_HOST_LEASE" release "${E2E_LEASE_HOST:-mac}" "${E2E_LEASE_OWNER:-rustfs-blueprint}" >/dev/null 2>&1 && log "host lease released"
   # only the cluster this run created, by its exact name
   if [ "$CLUSTER_CREATED" = 1 ]; then kind delete cluster --name "$CL" >/dev/null 2>&1 && log "deleted kind cluster $CL"; fi
   [ -n "${E2E_LOG:-}" ] || log "log: $LOG (temporary directory $WORK, removed on exit of the shell that holds it)"
@@ -54,6 +57,12 @@ diag() { DIAGGED=1; sec "DIAGNOSTICS ($1)"
     for p in $(K -n $NS_BAO get pods -o name 2>/dev/null | head -6); do echo "--- logs $p"; K -n $NS_BAO logs "$p" --all-containers --tail=30 2>&1; done
   } 2>&1 | scrub | tee -a "$LOG" >/dev/null; }
 
+# optional: book this host for the duration of the run (unattended runs). E2E_HOST_LEASE=<path of host-lease.sh>
+LEASED=0
+if [ -n "${E2E_HOST_LEASE:-}" ]; then
+  "$E2E_HOST_LEASE" take "${E2E_LEASE_HOST:-mac}" "${E2E_LEASE_OWNER:-rustfs-blueprint}" "${E2E_LEASE_MINUTES:-90}" "rustfs-blueprint kind e2e" >/dev/null 2>&1 && LEASED=1
+  [ "$LEASED" = 1 ] && echo "host lease taken" || { echo "host lease requested but not taken"; exit 2; }
+fi
 # ---------------------------------------------------------------- preflight
 sec "preflight"
 command -v docker kind kubectl helm jq gpg python3 >/dev/null 2>&1 || fatal run preflight "a required tool is missing (docker kind kubectl helm jq gpg python3)"
@@ -184,44 +193,64 @@ storageClass:
   parameters: null
   allowVolumeExpansion: false
 buckets:
-  - {name: locked-a, objectLock: {mode: COMPLIANCE, days: 1}}
-  - {name: locked-b, objectLock: {mode: COMPLIANCE, days: 1}}
+  - {name: pam-recordings, objectLock: {mode: COMPLIANCE, days: 730}}
+  - {name: audit-export, objectLock: {mode: COMPLIANCE, days: 730}}
 identities:
-  - name: writer
-    secret: {name: writer-s3, namespace: $NS_A}
+  - name: recorder
+    secret: {name: recorder-s3, namespace: $NS_A}
+    client: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $NS_A}}, podSelector: {matchLabels: {client: recorder}}}
     statements:
       - actions: [s3:PutObject, s3:PutObjectRetention, s3:GetObjectRetention, s3:GetObject, s3:GetObjectVersion, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
-        objects: [{bucket: locked-a}, {bucket: locked-b}]
+        objects: [{bucket: pam-recordings}]
   - name: reader
     secret: {name: reader-s3, namespace: $NS_A}
+    client: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $NS_A}}, podSelector: {matchLabels: {client: reader}}}
     statements:
       - actions: [s3:GetObject, s3:GetObjectVersion]
-        objects: [{bucket: locked-a}]
+        objects: [{bucket: pam-recordings}]
   - name: holder
     secret: {name: holder-s3, namespace: $NS_A}
+    client: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $NS_A}}, podSelector: {matchLabels: {client: holder}}}
     statements:
       - actions: [s3:PutObjectLegalHold, s3:GetObjectLegalHold]
-        objects: [{bucket: locked-a}]
+        objects: [{bucket: pam-recordings}]
+  # the audit exporter: writes into audit-export ONLY
+  - name: writer
+    secret: {name: writer-s3, namespace: $NS_B}
+    client: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $NS_B}}, podSelector: {matchLabels: {client: writer}}}
+    statements:
+      - actions: [s3:PutObject, s3:PutObjectRetention]
+        objects: [{bucket: audit-export}]
+  # the verifier: UNCONDITIONAL ListBucket and the reads, on audit-export ONLY (a dedicated bucket, so that listing it is
+  # exactly what the verifier is for); nothing on pam-recordings
   - name: verifier
     secret: {name: verifier-s3, namespace: $NS_B}
+    client: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $NS_B}}, podSelector: {matchLabels: {client: verifier}}}
     statements:
-      - actions: [s3:GetObject, s3:GetObjectRetention, s3:GetObjectLegalHold, s3:GetObjectVersion]
-        objects: [{bucket: locked-b, prefix: export/}]
+      - actions: [s3:GetObject, s3:GetObjectRetention, s3:GetObjectVersion]
+        objects: [{bucket: audit-export}]
       - actions: [s3:ListBucket]
-        buckets: [{bucket: locked-b, listPrefix: export/}]
+        buckets: [{bucket: audit-export}]
+  # NEGATIVE case: a prefix-conditioned ListBucket cannot disclose a missing object (RustFS 1.1.0)
+  - name: scoped
+    secret: {name: scoped-s3, namespace: $NS_B}
+    client: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $NS_B}}, podSelector: {matchLabels: {client: scoped}}}
+    statements:
+      - actions: [s3:GetObject]
+        objects: [{bucket: audit-export, prefix: export/}]
+      - actions: [s3:ListBucket]
+        buckets: [{bucket: audit-export, listPrefix: export/}]
   - name: copier
     secret: {name: copier-s3, namespace: $NS_B}
+    client: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $NS_B}}, podSelector: {matchLabels: {client: copier}}}
     statements:
       - actions: [s3:GetObject, s3:GetObjectRetention, s3:GetObjectLegalHold, s3:GetObjectVersion]
-        objects: [{bucket: locked-a}, {bucket: locked-b}]
+        objects: [{bucket: pam-recordings}, {bucket: audit-export}]
       - actions: [s3:ListBucket, s3:ListBucketVersions]
-        buckets: [{bucket: locked-a}, {bucket: locked-b}]
+        buckets: [{bucket: pam-recordings}, {bucket: audit-export}]
 bootstrap:
   periodic: {enabled: true, schedule: "0 0 1 1 *"}
 networkPolicy:
-  ingress:
-    from:
-      - namespaceSelector: {matchLabels: {store-client: "true"}}
   egress:
     dns: [{cidr: 10.244.0.0/16}]
     openbao: [{cidr: 10.244.0.0/16, ports: [8200]}]
@@ -241,8 +270,8 @@ log "bootstrap log:"; K -n $NS logs "$bj" --all-containers --tail=80 2>&1 | scru
 K -n $NS get secret rustfs-root >/dev/null 2>&1 && record K "the root Secret exists, created in-cluster" PASS "keys: $(K -n $NS get secret rustfs-root -o jsonpath='{.data}' | jq -r 'keys|join(",")')" || record K "the root Secret exists" FAIL "missing"
 expect K "no static token anywhere: no kms-secret, no RUSTFS_KMS_VAULT_TOKEN in the pod spec" $( ! K -n $NS get secret -o name | grep -q kms-secret && ! K -n $NS get sts rustfs -o json | grep -q RUSTFS_KMS_VAULT_TOKEN && echo 1 || echo 0) "secrets: $(K -n $NS get secret -o name | tr '\n' ' ')"
 helm get values rustfs -n $NS -o json 2>/dev/null | grep -qiE 'secret_key|access_key|RUSTFS_SECRET' && record K "the root credential is not in the Helm release values" FAIL "found" || record K "the root credential is not in the Helm release values" PASS "none"
-for id in writer reader holder; do K -n $NS_A get secret $id-s3 >/dev/null 2>&1 && record K "Secret $NS_A/$id-s3 exists" PASS "keys: $(K -n $NS_A get secret $id-s3 -o jsonpath='{.data}' | jq -r 'keys|join(",")')" || record K "Secret $NS_A/$id-s3 exists" FAIL missing; done
-for id in verifier copier; do K -n $NS_B get secret $id-s3 >/dev/null 2>&1 && record K "Secret $NS_B/$id-s3 exists" PASS ok || record K "Secret $NS_B/$id-s3 exists" FAIL missing; done
+for id in recorder reader holder; do K -n $NS_A get secret $id-s3 >/dev/null 2>&1 && record K "Secret $NS_A/$id-s3 exists" PASS "keys: $(K -n $NS_A get secret $id-s3 -o jsonpath='{.data}' | jq -r 'keys|join(",")')" || record K "Secret $NS_A/$id-s3 exists" FAIL missing; done
+for id in writer verifier copier scoped; do K -n $NS_B get secret $id-s3 >/dev/null 2>&1 && record K "Secret $NS_B/$id-s3 exists" PASS ok || record K "Secret $NS_B/$id-s3 exists" FAIL missing; done
 K get sc rustfs-retain -o json | jq -e '.reclaimPolicy=="Retain" and .volumeBindingMode=="WaitForFirstConsumer" and (.metadata.annotations["helm.sh/resource-policy"]=="keep")' >/dev/null && record K "StorageClass rustfs-retain: Retain, WaitForFirstConsumer, resource-policy keep" PASS ok || record K "StorageClass rustfs-retain" FAIL "$(K get sc rustfs-retain -o yaml | head -20)"
 K -n $NS get pvc -o json | jq -e '[.items[] | select(.metadata.name|startswith("data-rustfs-"))] | length==4 and all(.spec.storageClassName=="rustfs-retain" and .status.phase=="Bound")' >/dev/null && record K "4 data PVCs bound to the chart's StorageClass" PASS ok || record K "4 data PVCs bound" FAIL "$(K -n $NS get pvc)"
 pvs=$(K get pv -o json | jq -r '[.items[] | select(.spec.claimRef.namespace=="store") | .spec.persistentVolumeReclaimPolicy] | unique | join(",")')
@@ -269,17 +298,17 @@ spec:
   securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
 Y
 }
-for id in writer reader holder; do mkclient $NS_A $id; done; for id in verifier copier; do mkclient $NS_B $id; done
-ns_of() { case $1 in verifier|copier) echo $NS_B;; *) echo $NS_A;; esac; }
-for id in writer reader holder verifier copier; do K -n "$(ns_of $id)" wait --for=condition=Ready pod/c-$id --timeout=300s >/dev/null 2>&1 || fatal run "client $id" "not Ready"; done
+for id in recorder reader holder; do mkclient $NS_A $id; done; for id in writer verifier copier scoped; do mkclient $NS_B $id; done
+ns_of() { case $1 in writer|verifier|copier|scoped) echo $NS_B;; *) echo $NS_A;; esac; }
+for id in $IDS; do K -n "$(ns_of $id)" wait --for=condition=Ready pod/c-$id --timeout=300s >/dev/null 2>&1 || fatal run "client $id" "not Ready"; done
 # as ID args...: runs `aws s3api args` as that identity; sets OUT (stdout+stderr) and RC
 as() { local id=$1; shift; OUT=$(K -n "$(ns_of $id)" exec c-$id -- aws "$@" 2>&1); RC=$?; }
 denied() { printf '%s' "$OUT" | grep -qE '\(403\)|AccessDenied|Access Denied|Forbidden'; }
 notfound() { printf '%s' "$OUT" | grep -qE '\(404\)|NoSuchKey|Not Found|NoSuchVersion'; }
 MARK="E2E-PLAINTEXT-MARKER-$RANDOM$RANDOM$RANDOM"
-for id in writer; do K -n $NS_A exec c-$id -- sh -c "i=0; while [ \$i -lt 40 ]; do echo $MARK-line-\$i; i=\$((i+1)); done > /tmp/obj" ; done
-K -n $NS_A exec c-writer -- sh -c "echo other-payload-$MARK > /tmp/obj2"
-SHA=$(K -n $NS_A exec c-writer -- sh -c "sha256sum /tmp/obj | cut -d' ' -f1")
+for id in recorder; do K -n $NS_A exec c-$id -- sh -c "i=0; while [ \$i -lt 40 ]; do echo $MARK-line-\$i; i=\$((i+1)); done > /tmp/obj" ; done
+K -n $NS_A exec c-recorder -- sh -c "echo other-payload-$MARK > /tmp/obj2"
+SHA=$(K -n $NS_A exec c-recorder -- sh -c "sha256sum /tmp/obj | cut -d' ' -f1")
 until2=$(date -u -v+2d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+2 days' +%Y-%m-%dT%H:%M:%SZ)
 
 # ---------------------------------------------------------------- A: Kubernetes auth
@@ -289,7 +318,7 @@ for acc in $(bao_a list -format=json auth/token/accessors 2>/dev/null | jq -r '.
   bao_a token lookup -accessor -format=json "$acc" 2>/dev/null | jq -e '.data.path=="auth/kubernetes/login/consumer-rustfs" or ((.data.policies|index("consumer-rustfs")) != null)' >/dev/null 2>&1 && tokens=$((tokens+1))
 done
 expect A "OpenBao holds tokens issued by Kubernetes login for the consumer role (one per pod, at least 1)" $([ "$tokens" -ge 1 ] && echo 1 || echo 0) "tokens with the consumer policy: $tokens"
-as writer s3api put-object --bucket locked-a --key a/k1 --body /tmp/obj --server-side-encryption aws:kms --ssekms-key-id store-key
+as recorder s3api put-object --bucket pam-recordings --key a/k1 --body /tmp/obj --server-side-encryption aws:kms --ssekms-key-id store-key
 expect A "SSE-KMS PUT succeeds through the Kubernetes-authenticated token" $([ $RC = 0 ] && echo 1 || echo 0) "$OUT"
 log "A2: delete the OpenBao role, restart one store pod: a fresh login must not succeed"
 bao_a delete auth/kubernetes/role/consumer-rustfs >/dev/null 2>&1
@@ -301,21 +330,21 @@ klog=$(K -n $NS logs rustfs-3 --tail=300 2>&1; K -n $NS logs rustfs-3 --previous
 reconcile_bao >/dev/null 2>&1 && record A "OpenBao reconcile restored the role" PASS ok || record A "OpenBao reconcile restored the role" INSTR "reconcile job failed"
 wait_ready 300s && record A "after the role is back the pod becomes Ready and the set is whole again" PASS "ok" || record A "after the role is back all 4 pods Ready" FAIL "$(K -n $NS get pods | tail -5)"
 retry 120 bash -c "kubectl -n $NS exec -c rustfs rustfs-3 -- true" >/dev/null 2>&1
-as writer s3api put-object --bucket locked-a --key a/k2 --body /tmp/obj2 --server-side-encryption aws:kms --ssekms-key-id store-key
+as recorder s3api put-object --bucket pam-recordings --key a/k2 --body /tmp/obj2 --server-side-encryption aws:kms --ssekms-key-id store-key
 expect A "SSE-KMS PUT works again after the fresh login (role restored)" $([ $RC = 0 ] && echo 1 || echo 0) "$OUT"
 
 # ---------------------------------------------------------------- S: SSE-KMS
 sec "S: SSE-KMS write and read"
-as writer s3api put-object --bucket locked-a --key s/explicit --body /tmp/obj --server-side-encryption aws:kms --ssekms-key-id store-key --object-lock-mode COMPLIANCE --object-lock-retain-until-date "$until2" --checksum-algorithm SHA256
+as recorder s3api put-object --bucket pam-recordings --key s/explicit --body /tmp/obj --server-side-encryption aws:kms --ssekms-key-id store-key --object-lock-mode COMPLIANCE --object-lock-retain-until-date "$until2" --checksum-algorithm SHA256
 EXPL_RC=$RC; log "explicit PUT: rc=$RC $(printf '%s' "$OUT" | cut -c1-200)"
-as writer s3api put-object --bucket locked-a --key s/default --body /tmp/obj
+as recorder s3api put-object --bucket pam-recordings --key s/default --body /tmp/obj
 DEF_RC=$RC
-as writer s3api head-object --bucket locked-a --key s/explicit; echo "$OUT" | grep -q '"aws:kms"' && record S "explicit SSE-KMS object: HEAD shows aws:kms" PASS "ok" || record S "explicit SSE-KMS object: HEAD shows aws:kms" FAIL "rc=$EXPL_RC $OUT"
-as writer s3api head-object --bucket locked-a --key s/default; echo "$OUT" | grep -q '"aws:kms"' && record S "header-less PUT into the default-encrypted bucket is aws:kms" PASS "ok" || record S "header-less PUT into the default-encrypted bucket is aws:kms" FAIL "rc=$DEF_RC $OUT"
-as reader s3api get-object --bucket locked-a --key s/explicit /tmp/out.bin; GRC=$RC
+as recorder s3api head-object --bucket pam-recordings --key s/explicit; echo "$OUT" | grep -q '"aws:kms"' && record S "explicit SSE-KMS object: HEAD shows aws:kms" PASS "ok" || record S "explicit SSE-KMS object: HEAD shows aws:kms" FAIL "rc=$EXPL_RC $OUT"
+as recorder s3api head-object --bucket pam-recordings --key s/default; echo "$OUT" | grep -q '"aws:kms"' && record S "header-less PUT into the default-encrypted bucket is aws:kms" PASS "ok" || record S "header-less PUT into the default-encrypted bucket is aws:kms" FAIL "rc=$DEF_RC $OUT"
+as reader s3api get-object --bucket pam-recordings --key s/explicit /tmp/out.bin; GRC=$RC
 got=$(K -n $NS_A exec c-reader -- sh -c "sha256sum /tmp/out.bin | cut -d' ' -f1" 2>/dev/null)
 expect S "GET returns the identical bytes (decrypted through OpenBao)" $([ $GRC = 0 ] && [ "$got" = "$SHA" ] && echo 1 || echo 0) "rc=$GRC sha ${got:0:12} want ${SHA:0:12}"
-as writer s3api get-object-retention --bucket locked-a --key s/explicit; echo "$OUT" | grep -q COMPLIANCE && record S "the encrypted object is COMPLIANCE-locked" PASS ok || record S "the encrypted object is COMPLIANCE-locked" FAIL "$OUT"
+as recorder s3api get-object-retention --bucket pam-recordings --key s/explicit; echo "$OUT" | grep -q COMPLIANCE && record S "the encrypted object is COMPLIANCE-locked" PASS ok || record S "the encrypted object is COMPLIANCE-locked" FAIL "$OUT"
 # plaintext scan, planted control first
 K -n $NS exec -c rustfs rustfs-0 -- sh -c "echo $MARK-planted > /data/.planted-control" >/dev/null 2>&1
 scan_pod() { K -n $NS exec -c rustfs rustfs-$1 -- sh -c "grep -rl '$MARK' /data 2>/dev/null | wc -l" 2>/dev/null | tr -d ' \r\n'; }
@@ -324,63 +353,73 @@ K -n $NS exec -c rustfs rustfs-0 -- rm -f /data/.planted-control >/dev/null 2>&1
 [ "${c0:-0}" -ge 1 ] 2>/dev/null && record S "plaintext scan control: the planted marker is found" PASS "files: $c0" || record S "plaintext scan control: the planted marker is found" INSTR "files: ${c0:-none}"
 total=0; for i in 0 1 2 3; do n=$(scan_pod $i); total=$((total + ${n:-0})); done
 expect S "no plaintext marker on any of the 4 volumes (all of /data, including .rustfs.sys)" $([ "$total" = 0 ] && echo 1 || echo 0) "files with the marker: $total"
-as writer s3api put-object --bucket locked-b --key export/o1 --body /tmp/obj2; as writer s3api put-object --bucket locked-b --key other/o2 --body /tmp/obj2
+as writer s3api put-object --bucket audit-export --key export/o1 --body /etc/hostname; as writer s3api put-object --bucket audit-export --key other/o2 --body /etc/hostname
 
-# ---------------------------------------------------------------- V: verifier prefix-scoped list
+# ---------------------------------------------------------------- V: the verifier (dedicated bucket, unconditional ListBucket)
 sec "V: the verifier"
-# MEASURED, not the AWS-like 404: RustFS 1.1.0 never lets an s3:prefix-conditioned ListBucket disclose a missing object
-# (rustfs/src/storage/access_owned/tests/object_read.rs, "object reads have no listing prefix"), so a missing key under the
-# prefix and a forbidden key look the same (403). The check below pins that behaviour so a change upstream is noticed.
-as verifier s3api head-object --bucket locked-b --key export/does-not-exist
-denied && record V "HEAD of a missing key under the prefix is 403, not 404 (prefix-scoped ListBucket does not disclose absence in RustFS 1.1.0)" PASS "$(printf '%s' "$OUT" | cut -c1-120)" || record V "HEAD of a missing key under the prefix is 403 (measured behaviour)" FAIL "rc=$RC $OUT"
-as verifier s3api get-object --bucket locked-b --key export/does-not-exist /tmp/x
-denied && record V "GET of a missing key under the prefix is AccessDenied (measured behaviour)" PASS "$(printf '%s' "$OUT" | cut -c1-120)" || record V "GET of a missing key under the prefix is AccessDenied (measured behaviour)" FAIL "rc=$RC $OUT"
-as verifier s3api head-object --bucket locked-b --key other/does-not-exist
-denied && record V "HEAD of a missing key OUTSIDE the prefix -> refused (403)" PASS "$OUT" || record V "HEAD of a missing key OUTSIDE the prefix -> refused (403)" FAIL "rc=$RC $OUT"
-as verifier s3api list-objects-v2 --bucket locked-b --prefix export/
-{ [ $RC = 0 ] && echo "$OUT" | grep -q 'export/o1'; } && record V "list within the prefix works and shows the object" PASS ok || record V "list within the prefix works and shows the object" FAIL "rc=$RC $OUT"
-as verifier s3api list-objects-v2 --bucket locked-b --prefix other/
-denied && record V "list outside the prefix is refused" PASS ok || record V "list outside the prefix is refused" FAIL "rc=$RC $OUT"
-as verifier s3api list-objects-v2 --bucket locked-b
-denied && record V "list of the whole bucket (no prefix) is refused" PASS ok || record V "list of the whole bucket (no prefix) is refused" FAIL "rc=$RC $OUT"
-as verifier s3api get-object --bucket locked-b --key export/o1 /tmp/x; [ $RC = 0 ] && record V "GET of an existing object under the prefix works" PASS ok || record V "GET of an existing object under the prefix works" FAIL "$OUT"
-as verifier s3api get-object --bucket locked-b --key other/o2 /tmp/x; denied && record V "GET of an existing object outside the prefix is refused" PASS ok || record V "GET of an existing object outside the prefix is refused" FAIL "$OUT"
-as verifier s3api get-object --bucket locked-a --key s/explicit /tmp/x; denied && record V "GET in the other bucket is refused" PASS ok || record V "GET in the other bucket is refused" FAIL "$OUT"
-as verifier s3api put-object --bucket locked-b --key export/w --body /etc/hostname; denied && record V "PUT is refused" PASS ok || record V "PUT is refused" FAIL "$OUT"
-as verifier s3api get-object-retention --bucket locked-b --key export/o1; { [ $RC = 0 ] && echo "$OUT" | grep -q COMPLIANCE; } && record V "the verifier reads retention (COMPLIANCE) of an object under the prefix" PASS ok || record V "the verifier reads retention of an object under the prefix" FAIL "$OUT"
+# The rule (README): an identity that must tell "missing" from "forbidden" needs an UNCONDITIONAL s3:ListBucket, so it gets
+# a dedicated bucket instead of a prefix. Listing audit-export is exactly what the verifier is for.
+as verifier s3api head-object --bucket audit-export --key export/does-not-exist
+notfound && record V "HEAD of a missing key in audit-export -> 404" PASS "$(printf '%s' "$OUT" | cut -c1-120)" || record V "HEAD of a missing key in audit-export -> 404" FAIL "rc=$RC $OUT"
+as verifier s3api get-object --bucket audit-export --key export/does-not-exist /tmp/x
+{ notfound && printf '%s' "$OUT" | grep -q NoSuchKey; } && record V "GET of a missing key in audit-export -> NoSuchKey" PASS "$(printf '%s' "$OUT" | cut -c1-120)" || record V "GET of a missing key in audit-export -> NoSuchKey" FAIL "rc=$RC $OUT"
+as verifier s3api get-object --bucket audit-export --key export/o1 /tmp/x; [ $RC = 0 ] && record V "GET of an existing object in audit-export works" PASS ok || record V "GET of an existing object in audit-export works" FAIL "$OUT"
+as verifier s3api list-objects-v2 --bucket audit-export
+{ [ $RC = 0 ] && echo "$OUT" | grep -q 'export/o1'; } && record V "list of audit-export works and shows the objects" PASS ok || record V "list of audit-export works" FAIL "rc=$RC $OUT"
+as verifier s3api get-object-retention --bucket audit-export --key export/o1; { [ $RC = 0 ] && echo "$OUT" | grep -q COMPLIANCE; } && record V "the verifier reads the retention (COMPLIANCE) of an audit-export object" PASS ok || record V "the verifier reads retention" FAIL "$OUT"
+as verifier s3api list-object-versions --bucket audit-export --prefix export/o1; record V "list-object-versions as the verifier (not granted: s3:ListBucketVersions)" INFO "rc=$RC $(printf '%s' "$OUT" | tr -d '\n ' | cut -c1-100)"
+# the other bucket: everything is 403, existing or missing
+as verifier s3api head-object --bucket pam-recordings --key s/explicit; denied && record V "HEAD in pam-recordings (existing key) -> 403" PASS ok || record V "HEAD in pam-recordings (existing) -> 403" FAIL "rc=$RC $OUT"
+as verifier s3api head-object --bucket pam-recordings --key s/does-not-exist; denied && record V "HEAD in pam-recordings (missing key) -> 403, not 404" PASS ok || record V "HEAD in pam-recordings (missing) -> 403" FAIL "rc=$RC $OUT"
+as verifier s3api get-object --bucket pam-recordings --key s/explicit /tmp/x; denied && record V "GET in pam-recordings is refused" PASS ok || record V "GET in pam-recordings is refused" FAIL "$OUT"
+as verifier s3api list-objects-v2 --bucket pam-recordings; denied && record V "list of pam-recordings is refused" PASS ok || record V "list of pam-recordings is refused" FAIL "rc=$RC $OUT"
+as verifier s3api put-object --bucket audit-export --key export/w --body /etc/hostname; denied && record V "PUT into audit-export is refused" PASS ok || record V "PUT into audit-export is refused" FAIL "$OUT"
+as verifier s3api delete-object --bucket audit-export --key export/o1; denied && record V "DELETE in audit-export is refused" PASS ok || record V "DELETE in audit-export is refused" FAIL "$OUT"
 as verifier s3api list-buckets; record V "list-buckets as the verifier" INFO "rc=$RC $(printf '%s' "$OUT" | tr -d '\n ' | cut -c1-160)"
+# the writer: audit-export only, put and put-retention only
+as writer s3api put-object --bucket audit-export --key export/o3 --body /etc/hostname; [ $RC = 0 ] && record V "the writer puts into audit-export" PASS ok || record V "the writer puts into audit-export" FAIL "$OUT"
+as writer s3api put-object --bucket pam-recordings --key w/x --body /etc/hostname; denied && record V "the writer cannot put into pam-recordings" PASS ok || record V "the writer cannot put into pam-recordings" FAIL "$OUT"
+as writer s3api get-object --bucket audit-export --key export/o1 /tmp/x; denied && record V "the writer cannot read back" PASS ok || record V "the writer cannot read back" FAIL "$OUT"
+as writer s3api list-objects-v2 --bucket audit-export; denied && record V "the writer cannot list" PASS ok || record V "the writer cannot list" FAIL "$OUT"
+# NEGATIVE, labelled: prefix-scoped ListBucket cannot disclose a missing object (RustFS 1.1.0, object_read.rs:45-81)
+as scoped s3api head-object --bucket audit-export --key export/does-not-exist
+denied && record V "NEGATIVE: prefix-scoped ListBucket cannot disclose missing (RustFS 1.1.0, object_read.rs:45-81): HEAD of a missing key under the prefix is 403" PASS "$(printf '%s' "$OUT" | cut -c1-100)" || record V "NEGATIVE: prefix-scoped ListBucket, HEAD missing under the prefix is 403" FAIL "rc=$RC $OUT"
+as scoped s3api get-object --bucket audit-export --key export/does-not-exist /tmp/x
+denied && record V "NEGATIVE: prefix-scoped ListBucket, GET of a missing key under the prefix is AccessDenied" PASS "$(printf '%s' "$OUT" | cut -c1-100)" || record V "NEGATIVE: prefix-scoped ListBucket, GET missing is AccessDenied" FAIL "rc=$RC $OUT"
+as scoped s3api list-objects-v2 --bucket audit-export --prefix export/; { [ $RC = 0 ] && echo "$OUT" | grep -q 'export/o1'; } && record V "the prefix-scoped identity can list inside its prefix" PASS ok || record V "the prefix-scoped identity can list inside its prefix" FAIL "$OUT"
+as scoped s3api list-objects-v2 --bucket audit-export --prefix other/; denied && record V "the prefix-scoped identity cannot list outside its prefix" PASS ok || record V "the prefix-scoped identity cannot list outside" FAIL "$OUT"
 
 # ---------------------------------------------------------------- L: the identity matrix and the locks
 sec "L: identity matrix, Object Lock, checksums, the root key"
-VID=$(K -n $NS_B exec c-copier -- aws s3api list-object-versions --bucket locked-a --prefix s/explicit --query 'Versions[0].VersionId' --output text 2>/dev/null)
-as writer s3api delete-object --bucket locked-a --key s/explicit --version-id "$VID"; denied && record L "writer cannot delete a version (no s3:DeleteObject)" PASS ok || record L "writer cannot delete a version" FAIL "rc=$RC $OUT"
-as writer s3api put-object-legal-hold --bucket locked-a --key s/explicit --legal-hold Status=ON; denied && record L "writer cannot set a legal hold" PASS ok || record L "writer cannot set a legal hold" FAIL "$OUT"
-as writer list-buckets 2>/dev/null; as writer s3api list-objects-v2 --bucket locked-a; denied && record L "writer cannot list (no s3:ListBucket)" PASS ok || record L "writer cannot list" FAIL "$OUT"
-as reader s3api get-object --bucket locked-a --key s/default /tmp/x; [ $RC = 0 ] && record L "reader can GET" PASS ok || record L "reader can GET" FAIL "$OUT"
-as reader s3api put-object --bucket locked-a --key r/x --body /etc/hostname; denied && record L "reader cannot PUT" PASS ok || record L "reader cannot PUT" FAIL "$OUT"
-as reader s3api get-object --bucket locked-b --key export/o1 /tmp/x; denied && record L "reader cannot read the other bucket" PASS ok || record L "reader cannot read the other bucket" FAIL "$OUT"
-as holder s3api put-object-legal-hold --bucket locked-a --key s/default --legal-hold Status=ON; [ $RC = 0 ] && record L "holder sets a legal hold" PASS ok || record L "holder sets a legal hold" FAIL "$OUT"
-as holder s3api get-object-legal-hold --bucket locked-a --key s/default; echo "$OUT" | grep -q '"ON"' && record L "holder reads the legal hold (ON)" PASS ok || record L "holder reads the legal hold" FAIL "$OUT"
-as holder s3api get-object --bucket locked-a --key s/default /tmp/x; denied && record L "holder cannot read the data" PASS ok || record L "holder cannot read the data" FAIL "$OUT"
-as holder s3api put-object --bucket locked-a --key h/x --body /etc/hostname; denied && record L "holder cannot PUT" PASS ok || record L "holder cannot PUT" FAIL "$OUT"
-as copier s3api list-objects-v2 --bucket locked-a; { [ $RC = 0 ] && echo "$OUT" | grep -q 's/explicit'; } && record L "copier lists locked-a" PASS ok || record L "copier lists locked-a" FAIL "$OUT"
-as copier s3api list-object-versions --bucket locked-b; [ $RC = 0 ] && record L "copier lists versions of locked-b" PASS ok || record L "copier lists versions of locked-b" FAIL "$OUT"
-as copier s3api get-object-legal-hold --bucket locked-a --key s/default; echo "$OUT" | grep -q '"ON"' && record L "copier reads the legal hold the holder set" PASS ok || record L "copier reads the legal hold" FAIL "$OUT"
-as copier s3api put-object --bucket locked-a --key c/x --body /etc/hostname; denied && record L "copier cannot PUT" PASS ok || record L "copier cannot PUT" FAIL "$OUT"
-as copier s3api delete-object --bucket locked-a --key s/explicit --version-id "$VID"; denied && record L "copier cannot delete" PASS ok || record L "copier cannot delete" FAIL "$OUT"
-as copier s3api list-buckets; { echo "$OUT" | grep -q locked-a && echo "$OUT" | grep -q locked-b; } && record L "copier ListBuckets shows exactly the buckets it may list" PASS "$(printf '%s' "$OUT" | tr -d '\n ' | cut -c1-120)" || record L "copier ListBuckets" FAIL "$OUT"
-as writer s3api put-object --bucket locked-a --key c/bad --body /tmp/obj --checksum-sha256 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; [ $RC != 0 ] && record L "a wrong sha256 on PUT is rejected" PASS "$(printf '%s' "$OUT" | cut -c1-120)" || record L "a wrong sha256 on PUT is rejected" FAIL "accepted"
-as copier s3api list-object-versions --bucket locked-a --prefix c/bad; echo "$OUT" | grep -q '"Key"' && record L "the rejected PUT left no object" FAIL "$OUT" || record L "the rejected PUT left no object" PASS ok
+VID=$(K -n $NS_B exec c-copier -- aws s3api list-object-versions --bucket pam-recordings --prefix s/explicit --query 'Versions[0].VersionId' --output text 2>/dev/null)
+as recorder s3api delete-object --bucket pam-recordings --key s/explicit --version-id "$VID"; denied && record L "recorder cannot delete a version (no s3:DeleteObject)" PASS ok || record L "recorder cannot delete a version" FAIL "rc=$RC $OUT"
+as recorder s3api put-object-legal-hold --bucket pam-recordings --key s/explicit --legal-hold Status=ON; denied && record L "recorder cannot set a legal hold" PASS ok || record L "recorder cannot set a legal hold" FAIL "$OUT"
+as recorder list-buckets 2>/dev/null; as recorder s3api list-objects-v2 --bucket pam-recordings; denied && record L "recorder cannot list (no s3:ListBucket)" PASS ok || record L "recorder cannot list" FAIL "$OUT"
+as reader s3api get-object --bucket pam-recordings --key s/default /tmp/x; [ $RC = 0 ] && record L "reader can GET" PASS ok || record L "reader can GET" FAIL "$OUT"
+as reader s3api put-object --bucket pam-recordings --key r/x --body /etc/hostname; denied && record L "reader cannot PUT" PASS ok || record L "reader cannot PUT" FAIL "$OUT"
+as reader s3api get-object --bucket audit-export --key export/o1 /tmp/x; denied && record L "reader cannot read the other bucket" PASS ok || record L "reader cannot read the other bucket" FAIL "$OUT"
+as holder s3api put-object-legal-hold --bucket pam-recordings --key s/default --legal-hold Status=ON; [ $RC = 0 ] && record L "holder sets a legal hold" PASS ok || record L "holder sets a legal hold" FAIL "$OUT"
+as holder s3api get-object-legal-hold --bucket pam-recordings --key s/default; echo "$OUT" | grep -q '"ON"' && record L "holder reads the legal hold (ON)" PASS ok || record L "holder reads the legal hold" FAIL "$OUT"
+as holder s3api get-object --bucket pam-recordings --key s/default /tmp/x; denied && record L "holder cannot read the data" PASS ok || record L "holder cannot read the data" FAIL "$OUT"
+as holder s3api put-object --bucket pam-recordings --key h/x --body /etc/hostname; denied && record L "holder cannot PUT" PASS ok || record L "holder cannot PUT" FAIL "$OUT"
+as copier s3api list-objects-v2 --bucket pam-recordings; { [ $RC = 0 ] && echo "$OUT" | grep -q 's/explicit'; } && record L "copier lists pam-recordings" PASS ok || record L "copier lists pam-recordings" FAIL "$OUT"
+as copier s3api list-object-versions --bucket audit-export; [ $RC = 0 ] && record L "copier lists versions of audit-export" PASS ok || record L "copier lists versions of audit-export" FAIL "$OUT"
+as copier s3api get-object-legal-hold --bucket pam-recordings --key s/default; echo "$OUT" | grep -q '"ON"' && record L "copier reads the legal hold the holder set" PASS ok || record L "copier reads the legal hold" FAIL "$OUT"
+as copier s3api put-object --bucket pam-recordings --key c/x --body /etc/hostname; denied && record L "copier cannot PUT" PASS ok || record L "copier cannot PUT" FAIL "$OUT"
+as copier s3api delete-object --bucket pam-recordings --key s/explicit --version-id "$VID"; denied && record L "copier cannot delete" PASS ok || record L "copier cannot delete" FAIL "$OUT"
+as copier s3api list-buckets; { echo "$OUT" | grep -q pam-recordings && echo "$OUT" | grep -q audit-export; } && record L "copier ListBuckets shows exactly the buckets it may list" PASS "$(printf '%s' "$OUT" | tr -d '\n ' | cut -c1-120)" || record L "copier ListBuckets" FAIL "$OUT"
+as recorder s3api put-object --bucket pam-recordings --key c/bad --body /tmp/obj --checksum-sha256 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; [ $RC != 0 ] && record L "a wrong sha256 on PUT is rejected" PASS "$(printf '%s' "$OUT" | cut -c1-120)" || record L "a wrong sha256 on PUT is rejected" FAIL "accepted"
+as copier s3api list-object-versions --bucket pam-recordings --prefix c/bad; echo "$OUT" | grep -q '"Key"' && record L "the rejected PUT left no object" FAIL "$OUT" || record L "the rejected PUT left no object" PASS ok
 # root cannot break COMPLIANCE or a legal hold: run rc inside a store pod, the credential never leaves the pod
 rc_root() { K -n $NS exec -c rustfs rustfs-0 -- sh -c 'RC_HOST_s="http://$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY@127.0.0.1:9000" RC_CONFIG_DIR=/tmp/rc /usr/bin/rc "$@"' rc "$@" 2>&1; }
-HVID=$(K -n $NS_B exec c-copier -- aws s3api list-object-versions --bucket locked-a --prefix s/default --query 'Versions[0].VersionId' --output text 2>/dev/null)
-o=$(rc_root rm "s/locked-a/s/explicit" --version-id "$VID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record L "root cannot delete a COMPLIANCE version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a COMPLIANCE version" FAIL "$o"
-o=$(rc_root rm "s/locked-a/s/explicit" --version-id "$VID" --bypass); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record L "root cannot delete with the governance bypass flag" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete with the bypass" FAIL "$o"
-o=$(rc_root rm "s/locked-a/s/default" --version-id "$HVID"); echo "$o" | grep -qiE 'lock|retention|hold|denied|forbid|protected|WORM|fail' && record L "root cannot delete a legal-hold version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a legal-hold version" FAIL "$o"
-as copier s3api get-object --bucket locked-a --key s/explicit /tmp/x; [ $RC = 0 ] && record L "the objects stay readable after the delete attempts" PASS ok || record L "the objects stay readable" FAIL "$OUT"
-o=$(rc_root rb "s/locked-a" --force 2>&1 | head -3); record L "root cannot delete a non-empty locked bucket" INFO "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)"; K -n $NS exec -c rustfs rustfs-0 -- true >/dev/null 2>&1
-o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record L "the bucket default retention is COMPLIANCE, read back" PASS "$(echo "$o" | grep -o '"duration":{[^}]*}')" || record L "the bucket default retention is COMPLIANCE" FAIL "$o"
-o=$(rc_root bucket encryption info s/locked-a); echo "$o" | grep -q store-key && record L "the bucket default encryption is SSE-KMS with the key, read back" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)" || record L "the bucket default encryption" FAIL "$o"
+HVID=$(K -n $NS_B exec c-copier -- aws s3api list-object-versions --bucket pam-recordings --prefix s/default --query 'Versions[0].VersionId' --output text 2>/dev/null)
+o=$(rc_root rm "s/pam-recordings/s/explicit" --version-id "$VID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record L "root cannot delete a COMPLIANCE version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a COMPLIANCE version" FAIL "$o"
+o=$(rc_root rm "s/pam-recordings/s/explicit" --version-id "$VID" --bypass); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record L "root cannot delete with the governance bypass flag" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete with the bypass" FAIL "$o"
+o=$(rc_root rm "s/pam-recordings/s/default" --version-id "$HVID"); echo "$o" | grep -qiE 'lock|retention|hold|denied|forbid|protected|WORM|fail' && record L "root cannot delete a legal-hold version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a legal-hold version" FAIL "$o"
+as copier s3api get-object --bucket pam-recordings --key s/explicit /tmp/x; [ $RC = 0 ] && record L "the objects stay readable after the delete attempts" PASS ok || record L "the objects stay readable" FAIL "$OUT"
+o=$(rc_root rb "s/pam-recordings" --force 2>&1 | head -3); record L "root cannot delete a non-empty locked bucket" INFO "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)"; K -n $NS exec -c rustfs rustfs-0 -- true >/dev/null 2>&1
+o=$(rc_root bucket lock info s/pam-recordings --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record L "the bucket default retention is COMPLIANCE, read back" PASS "$(echo "$o" | grep -o '"duration":{[^}]*}')" || record L "the bucket default retention is COMPLIANCE" FAIL "$o"
+o=$(rc_root bucket encryption info s/pam-recordings); echo "$o" | grep -q store-key && record L "the bucket default encryption is SSE-KMS with the key, read back" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)" || record L "the bucket default encryption" FAIL "$o"
 # the root key is referenced only by the store pods and the bootstrap pods
 refs=$(K get pods -A -o json | jq -r '.items[] | select([.spec.containers[]?, .spec.initContainers[]?] | map(.env // [] | map(.valueFrom.secretKeyRef.name // empty)) | flatten | index("rustfs-root")) | .metadata.name' | grep -vE '^rustfs-[0-3]$|^rustfs-bootstrap-' )
 vref=$(K get pods -A -o json | jq -r '.items[] | select(.spec.volumes // [] | map(.secret.secretName // empty) | index("rustfs-root")) | .metadata.name' | grep -vE '^rustfs-bootstrap-|^rustfs-[0-3]$')
@@ -389,27 +428,28 @@ expect L "the root Secret is referenced only by the store pods and the bootstrap
 bs=$(K -n $NS get pod -l app.kubernetes.io/component=bootstrap -o json | jq -r '.items[0].spec | [(.containers[] | select(.name=="reconcile") | .volumeMounts[].mountPath), (.initContainers[]? | select(.name=="identity-secrets") | (.env // [] | map(.name) | join(",")))] | join(" ")' 2>/dev/null)
 expect L "the bootstrap's root-key container has no API token mounted" $(echo "$bs" | grep -q serviceaccount && echo 0 || echo 1) "$bs"
 o=$(K get secrets -A -o json | jq -r '.items[] | select(.data.AWS_SECRET_ACCESS_KEY != null) | .metadata.namespace + "/" + .metadata.name' | sort | tr '\n' ' ')
-expect L "S3 identity Secrets exist only in the declared namespaces" $([ "$o" = "$NS_A/holder-s3 $NS_A/reader-s3 $NS_A/writer-s3 $NS_B/copier-s3 $NS_B/verifier-s3 " ] && echo 1 || echo 0) "$o"
+expect L "S3 identity Secrets exist only in the declared namespaces" $([ "$o" = "$NS_A/holder-s3 $NS_A/reader-s3 $NS_A/recorder-s3 $NS_B/copier-s3 $NS_B/verifier-s3 " ] && echo 1 || echo 0) "$o"
 
 # ---------------------------------------------------------------- N: NetworkPolicy
 sec "N: NetworkPolicy"
 K -n $NS_O run np-httpd --image=$BUSYBOX_IMAGE --restart=Never -- httpd -f -p 8080 >/dev/null; K -n $NS_O run np-other --image=$BUSYBOX_IMAGE --restart=Never -- sleep 3600 >/dev/null
-K -n $NS run np-same --image=$BUSYBOX_IMAGE --restart=Never -- sleep 3600 >/dev/null; K -n $NS_A run np-client --image=$BUSYBOX_IMAGE --restart=Never -- sleep 3600 >/dev/null
-K -n $NS_O wait --for=condition=Ready pod/np-httpd pod/np-other --timeout=240s >/dev/null 2>&1; K -n $NS wait --for=condition=Ready pod/np-same --timeout=240s >/dev/null 2>&1; K -n $NS_A wait --for=condition=Ready pod/np-client --timeout=240s >/dev/null 2>&1
+K -n $NS run np-same --image=$BUSYBOX_IMAGE --restart=Never -- sleep 3600 >/dev/null; K -n $NS_A run np-client --labels client=recorder --image=$BUSYBOX_IMAGE --restart=Never -- sleep 3600 >/dev/null; K -n $NS_A run np-nolabel --image=$BUSYBOX_IMAGE --restart=Never -- sleep 3600 >/dev/null
+K -n $NS_O wait --for=condition=Ready pod/np-httpd pod/np-other --timeout=240s >/dev/null 2>&1; K -n $NS wait --for=condition=Ready pod/np-same --timeout=240s >/dev/null 2>&1; K -n $NS_A wait --for=condition=Ready pod/np-client pod/np-nolabel --timeout=240s >/dev/null 2>&1
 reach() { # ns pod url -> HTTP | NOHTTP
   local r; r=$(K -n "$1" exec "$2" -- sh -c "wget -S -T 6 -q -O /dev/null '$3' 2>&1 | grep -c 'HTTP/'; true" 2>&1 | tr -d ' \r\n'); case "$r" in ''|*[!0-9]*) echo "ERR($r)";; 0) echo NOHTTP;; *) echo HTTP;; esac; }
 S3=http://rustfs-svc.$NS.svc.cluster.local:9000
 PODIP=$(K -n $NS get pod rustfs-0 -o jsonpath='{.status.podIP}')
 HIP=$(K -n $NS_O get pod np-httpd -o jsonpath='{.status.podIP}')
 c=$(reach $NS_O np-other "http://$HIP:8080/"); [ "$c" = HTTP ] && record N "control: the test target answers a pod in its own namespace" PASS ok || record N "control: the test target answers" INSTR "$c"
-a=$(reach $NS_A np-client "$S3/health"); b=$(reach $NS_O np-other "$S3/health"); d=$(reach $NS np-same "$S3/health")
+a=$(reach $NS_A np-client "$S3/health"); b=$(reach $NS_O np-other "$S3/health"); d=$(reach $NS np-same "$S3/health"); e=$(reach $NS_A np-nolabel "$S3/health")
+[ "$e" = NOHTTP ] && record N "a pod in the SAME client namespace without the identity's pod label gets no HTTP (the per-identity client peer is namespace AND pod)" PASS "$e" || record N "a pod in the client namespace without the pod label is refused" FAIL "$e"
 [ "$a" = HTTP ] && record N "a pod in a labelled client namespace reaches S3 (9000)" PASS ok || record N "a pod in a labelled client namespace reaches S3" FAIL "$a"
 { [ "$b" = NOHTTP ] && [ "$d" = NOHTTP ]; } && record N "unlabelled pods (other namespace, same namespace) get no HTTP from S3: NetworkPolicy is enforced" PASS "other=$b same=$d" || record N "unlabelled pods are refused" FAIL "other=$b same=$d (if HTTP, the CNI does not enforce NetworkPolicy)"
 a=$(reach $NS_O np-other "$S3/rustfs/admin/v3/info"); [ "$a" = NOHTTP ] && record N "the admin API (same port) is closed to an unlabelled pod" PASS ok || record N "the admin API is closed to an unlabelled pod" FAIL "$a"
 a=$(reach $NS_A np-client "$S3/rustfs/admin/v3/info"); record N "the admin API from a labelled client, no credentials" INFO "$a (the port is shared with S3; IAM answers, no admin action can be granted by this chart)"
 a=$(reach $NS_A np-client "http://rustfs-svc.$NS.svc.cluster.local:9001/"); b=$(reach $NS_A np-client "http://$PODIP:9001/")
 { [ "$a" = NOHTTP ] && [ "$b" = NOHTTP ]; } && record N "console port 9001 answers nothing (service or pod address)" PASS "svc=$a pod=$b" || record N "console port 9001 answers nothing" FAIL "svc=$a pod=$b"
-as writer s3api put-object --bucket locked-a --key n/x --body /tmp/obj2; [ $RC = 0 ] && record N "S3 with credentials works from a labelled client" PASS ok || record N "S3 with credentials works from a labelled client" FAIL "$OUT"
+as recorder s3api put-object --bucket pam-recordings --key n/x --body /tmp/obj2; [ $RC = 0 ] && record N "S3 with credentials works from a labelled client" PASS ok || record N "S3 with credentials works from a labelled client" FAIL "$OUT"
 nc_from_store() { K -n $NS exec -c rustfs rustfs-0 -- sh -c "nc -zw 4 $1 $2 >/dev/null 2>&1 && echo OPEN || echo CLOSED" 2>&1 | tr -d ' \r\n'; }
 r=$(nc_from_store "$HIP" 8080); [ "$r" = CLOSED ] && record N "egress: a store pod cannot reach another namespace's pod (not DNS, not OpenBao, not a peer)" PASS "$r" || record N "egress: a store pod cannot reach another namespace's pod" FAIL "$r"
 r=$(nc_from_store 1.1.1.1 443); [ "$r" = CLOSED ] && record N "egress: a store pod cannot reach the internet" PASS "$r" || record N "egress: a store pod cannot reach the internet" FAIL "$r"
@@ -420,11 +460,11 @@ r=$(nc_from_store "$(K -n $NS_A get pod np-client -o jsonpath='{.status.podIP}')
 # ---------------------------------------------------------------- B: bootstrap idempotence
 sec "B: the bootstrap is idempotent"
 snap() { # a deterministic text snapshot of what the bootstrap manages
-  { for b in locked-a locked-b; do echo "lock $b: $(rc_root bucket lock info s/$b --json | tr -d ' \n' | grep -o '"object_lock_enabled":[a-z]*,.*"default_retention":{[^}]*}[^}]*}')"; echo "enc $b: $(rc_root bucket encryption info s/$b | tr '\n' ' ')"; done
+  { for b in pam-recordings audit-export; do echo "lock $b: $(rc_root bucket lock info s/$b --json | tr -d ' \n' | grep -o '"object_lock_enabled":[a-z]*,.*"default_retention":{[^}]*}[^}]*}')"; echo "enc $b: $(rc_root bucket encryption info s/$b | tr '\n' ' ')"; done
     echo "policies: $(rc_root admin policy list s | sort | tr '\n' ' ')"
-    for id in writer reader holder verifier copier; do echo "pol-$id: $(rc_root admin policy info s pol-$id | tr -d ' \n' | sed 's/"update_date":"[^"]*"//')"; done
+    for id in $IDS; do echo "pol-$id: $(rc_root admin policy info s pol-$id | tr -d ' \n' | sed 's/"update_date":"[^"]*"//')"; done
     echo "users: $(rc_root admin user list s | sort | tr '\n' ' ')"
-    for ns_id in $NS_A/writer $NS_A/reader $NS_A/holder $NS_B/verifier $NS_B/copier; do echo "secret $ns_id: $(K -n "${ns_id%/*}" get secret "${ns_id#*/}-s3" -o jsonpath='{.metadata.uid} {.metadata.resourceVersion} {.data.AWS_SECRET_ACCESS_KEY}' | sha256sum | cut -c1-16)"; done
+    for ns_id in $ALLID; do echo "secret $ns_id: $(K -n "${ns_id%/*}" get secret "${ns_id#*/}-s3" -o jsonpath='{.metadata.uid} {.metadata.resourceVersion} {.data.AWS_SECRET_ACCESS_KEY}' | sha256sum | cut -c1-16)"; done
   }; }
 snap > "$WORK/snap1.txt"; log "snapshot 1: $(wc -l < "$WORK/snap1.txt") lines"
 [ "$(wc -l < "$WORK/snap1.txt")" -ge 15 ] || record B "snapshot is substantive" INSTR "$(cat "$WORK/snap1.txt" | cut -c1-200)"
@@ -436,7 +476,7 @@ done
 snap > "$WORK/snap2.txt"
 diff -u "$WORK/snap1.txt" "$WORK/snap2.txt" >"$WORK/snapdiff.txt" 2>&1 && record B "nothing changed after two more runs (locks, encryption, policies, users, identity Secrets: uid, version, key)" PASS "$(wc -l < "$WORK/snap2.txt") lines identical" || record B "nothing changed after two more runs" FAIL "$(head -12 "$WORK/snapdiff.txt" | scrub)"
 grep -q 'already in place' "$WORK/rerun-2.log" && grep -q 'exists, reused' "$WORK/rerun-2.log" && record B "re-run reports 'already in place' and 'exists, reused' (no creation)" PASS ok || record B "re-run reports no creation" FAIL "$(tail -12 "$WORK/rerun-2.log")"
-as writer s3api head-object --bucket locked-a --key s/explicit; [ $RC = 0 ] && record B "identities still authenticate with their first Secrets" PASS ok || record B "identities still authenticate" FAIL "$OUT"
+as recorder s3api head-object --bucket pam-recordings --key s/explicit; [ $RC = 0 ] && record B "identities still authenticate with their first Secrets" PASS ok || record B "identities still authenticate" FAIL "$OUT"
 
 # ---------------------------------------------------------------- X: no secret in any argv or environ of the bootstrap pod
 sec "X: no credential in the argv or the environment of any process of the bootstrap pod"
@@ -456,8 +496,8 @@ while [ $n -lt 4000 ]; do
 done
 '
 pat_input() { { K -n $NS get secret rustfs-root -o jsonpath='{.data.RUSTFS_SECRET_KEY}' | base64 -d; echo
-  for ns_id in $NS_A/writer $NS_A/reader $NS_A/holder $NS_B/verifier $NS_B/copier; do K -n "${ns_id%/*}" get secret "${ns_id#*/}-s3" -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d; echo; done; }; }
-patcount=$(pat_input | grep -c .); [ "$patcount" = 6 ] && record X "6 secret values to look for (root + 5 identities)" PASS "$patcount" || record X "6 secret values to look for" INSTR "got $patcount"
+  for ns_id in $ALLID; do K -n "${ns_id%/*}" get secret "${ns_id#*/}-s3" -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d; echo; done; }; }
+patcount=$(pat_input | grep -c .); [ "$patcount" = 8 ] && record X "8 secret values to look for (root + 7 identities)" PASS "$patcount" || record X "8 secret values to look for" INSTR "got $patcount"
 got_both=0
 for attempt in 1 2 3; do
   K -n $NS delete job xscan-$attempt --ignore-not-found >/dev/null 2>&1
@@ -484,13 +524,13 @@ K -n $NS get pod -l job-name=xscan-1 -o json 2>/dev/null | jq -e '[.items[].spec
 
 # ---------------------------------------------------------------- R: uninstall keeps, reinstall sees the same
 sec "R: uninstall and reinstall"
-as copier s3api list-object-versions --bucket locked-a --query 'Versions[].[Key,VersionId,ETag]' --output text; echo "$OUT" | sort > "$WORK/versions1.txt"
-as copier s3api get-object-retention --bucket locked-a --key s/explicit; echo "$OUT" | tr -d ' \n' > "$WORK/ret1.txt"
-as copier s3api get-object-legal-hold --bucket locked-a --key s/default; echo "$OUT" | tr -d ' \n' > "$WORK/lh1.txt"
-as reader s3api get-object --bucket locked-a --key s/explicit /tmp/out1.bin; sha1=$(K -n $NS_A exec c-reader -- sh -c "sha256sum /tmp/out1.bin | cut -d' ' -f1")
+as copier s3api list-object-versions --bucket pam-recordings --query 'Versions[].[Key,VersionId,ETag]' --output text; echo "$OUT" | sort > "$WORK/versions1.txt"
+as copier s3api get-object-retention --bucket pam-recordings --key s/explicit; echo "$OUT" | tr -d ' \n' > "$WORK/ret1.txt"
+as copier s3api get-object-legal-hold --bucket pam-recordings --key s/default; echo "$OUT" | tr -d ' \n' > "$WORK/lh1.txt"
+as reader s3api get-object --bucket pam-recordings --key s/explicit /tmp/out1.bin; sha1=$(K -n $NS_A exec c-reader -- sh -c "sha256sum /tmp/out1.bin | cut -d' ' -f1")
 pvc1=$(K -n $NS get pvc -o json | jq -r '[.items[] | select(.metadata.name|startswith("data-rustfs-")) | .metadata.uid] | sort | join(",")')
 sc1=$(K get sc rustfs-retain -o jsonpath='{.metadata.uid}'); root1=$(K -n $NS get secret rustfs-root -o jsonpath='{.metadata.uid}')
-sec1=$(for ns_id in $NS_A/writer $NS_A/reader $NS_A/holder $NS_B/verifier $NS_B/copier; do K -n "${ns_id%/*}" get secret "${ns_id#*/}-s3" -o jsonpath='{.metadata.uid}'; done | sha256sum | cut -c1-16)
+sec1=$(for ns_id in $ALLID; do K -n "${ns_id%/*}" get secret "${ns_id#*/}-s3" -o jsonpath='{.metadata.uid}'; done | sha256sum | cut -c1-16)
 [ "$(wc -l < "$WORK/versions1.txt")" -ge 3 ] || record R "versions recorded before uninstall" INSTR "$(cat "$WORK/versions1.txt" | head -3)"
 helm uninstall rustfs -n $NS --wait >>"$LOG" 2>&1 && record R "helm uninstall completed" PASS ok || record R "helm uninstall completed" FAIL "failed"
 sleep 10
@@ -499,7 +539,7 @@ pvc2=$(K -n $NS get pvc -o json | jq -r '[.items[] | select(.metadata.name|start
 expect R "the 4 data PVCs survive helm uninstall (same uids)" $([ -n "$pvc2" ] && [ "$pvc1" = "$pvc2" ] && echo 1 || echo 0) "before=${pvc1:0:30} after=${pvc2:0:30}"
 [ "$(K get sc rustfs-retain -o jsonpath='{.metadata.uid}' 2>/dev/null)" = "$sc1" ] && record R "the StorageClass survives helm uninstall" PASS ok || record R "the StorageClass survives helm uninstall" FAIL "gone or replaced"
 [ "$(K -n $NS get secret rustfs-root -o jsonpath='{.metadata.uid}' 2>/dev/null)" = "$root1" ] && record R "the root Secret survives" PASS ok || record R "the root Secret survives" FAIL "gone"
-sec2=$(for ns_id in $NS_A/writer $NS_A/reader $NS_A/holder $NS_B/verifier $NS_B/copier; do K -n "${ns_id%/*}" get secret "${ns_id#*/}-s3" -o jsonpath='{.metadata.uid}'; done | sha256sum | cut -c1-16)
+sec2=$(for ns_id in $ALLID; do K -n "${ns_id%/*}" get secret "${ns_id#*/}-s3" -o jsonpath='{.metadata.uid}'; done | sha256sum | cut -c1-16)
 [ "$sec1" = "$sec2" ] && record R "the identity Secrets survive" PASS ok || record R "the identity Secrets survive" FAIL "changed"
 pvs2=$(K get pv -o json | jq -r '[.items[] | select(.spec.claimRef.namespace=="store") | .status.phase + "/" + .spec.persistentVolumeReclaimPolicy] | unique | join(",")')
 expect R "the PVs stay Bound and Retain" $([ "$pvs2" = Bound/Retain ] && echo 1 || echo 0) "$pvs2"
@@ -510,45 +550,44 @@ bj2=$(K -n $NS get jobs -o name | grep -- '-bootstrap-[0-9a-f]\{8\}$' | head -1)
 pvc3=$(K -n $NS get pvc -o json | jq -r '[.items[] | select(.metadata.name|startswith("data-rustfs-")) | .metadata.uid] | sort | join(",")')
 expect R "the reinstalled store uses the same PVCs" $([ "$pvc1" = "$pvc3" ] && echo 1 || echo 0) "same uids"
 # the client pods' Secrets were created before; their credentials must still work
-as copier s3api list-object-versions --bucket locked-a --query 'Versions[].[Key,VersionId,ETag]' --output text; echo "$OUT" | sort > "$WORK/versions2.txt"
+as copier s3api list-object-versions --bucket pam-recordings --query 'Versions[].[Key,VersionId,ETag]' --output text; echo "$OUT" | sort > "$WORK/versions2.txt"
 diff -q "$WORK/versions1.txt" "$WORK/versions2.txt" >/dev/null && record R "the same objects and versions are there after the reinstall" PASS "$(wc -l < "$WORK/versions2.txt") versions" || record R "the same objects and versions" FAIL "$(diff "$WORK/versions1.txt" "$WORK/versions2.txt" | head -5)"
-as reader s3api get-object --bucket locked-a --key s/explicit /tmp/out2.bin; sha2=$(K -n $NS_A exec c-reader -- sh -c "sha256sum /tmp/out2.bin | cut -d' ' -f1")
+as reader s3api get-object --bucket pam-recordings --key s/explicit /tmp/out2.bin; sha2=$(K -n $NS_A exec c-reader -- sh -c "sha256sum /tmp/out2.bin | cut -d' ' -f1")
 expect R "the encrypted object reads back identical (the KMS side survived too)" $([ "$sha1" = "$sha2" ] && echo 1 || echo 0) "sha ${sha2:0:12}"
-as copier s3api get-object-retention --bucket locked-a --key s/explicit; [ "$(echo "$OUT" | tr -d ' \n')" = "$(cat "$WORK/ret1.txt")" ] && record R "the object's COMPLIANCE retention (mode and date) is unchanged" PASS "$(cat "$WORK/ret1.txt" | cut -c1-90)" || record R "the object's COMPLIANCE retention unchanged" FAIL "$OUT"
-as copier s3api get-object-legal-hold --bucket locked-a --key s/default; [ "$(echo "$OUT" | tr -d ' \n')" = "$(cat "$WORK/lh1.txt")" ] && record R "the legal hold is unchanged" PASS ok || record R "the legal hold is unchanged" FAIL "$OUT"
-o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record R "the bucket default retention is still COMPLIANCE" PASS ok || record R "the bucket default retention" FAIL "$o"
-o=$(rc_root rm "s/locked-a/s/explicit" --version-id "$VID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record R "after the reinstall root still cannot delete the COMPLIANCE version" PASS ok || record R "after the reinstall root still cannot delete" FAIL "$o"
-as writer s3api put-object --bucket locked-a --key r/after --body /tmp/obj2 --server-side-encryption aws:kms --ssekms-key-id store-key; [ $RC = 0 ] && record R "SSE-KMS writes work after the reinstall (fresh Kubernetes logins)" PASS ok || record R "SSE-KMS writes work after the reinstall" FAIL "$OUT"
+as copier s3api get-object-retention --bucket pam-recordings --key s/explicit; [ "$(echo "$OUT" | tr -d ' \n')" = "$(cat "$WORK/ret1.txt")" ] && record R "the object's COMPLIANCE retention (mode and date) is unchanged" PASS "$(cat "$WORK/ret1.txt" | cut -c1-90)" || record R "the object's COMPLIANCE retention unchanged" FAIL "$OUT"
+as copier s3api get-object-legal-hold --bucket pam-recordings --key s/default; [ "$(echo "$OUT" | tr -d ' \n')" = "$(cat "$WORK/lh1.txt")" ] && record R "the legal hold is unchanged" PASS ok || record R "the legal hold is unchanged" FAIL "$OUT"
+o=$(rc_root bucket lock info s/pam-recordings --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record R "the bucket default retention is still COMPLIANCE" PASS ok || record R "the bucket default retention" FAIL "$o"
+o=$(rc_root rm "s/pam-recordings/s/explicit" --version-id "$VID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record R "after the reinstall root still cannot delete the COMPLIANCE version" PASS ok || record R "after the reinstall root still cannot delete" FAIL "$o"
+as recorder s3api put-object --bucket pam-recordings --key r/after --body /tmp/obj2 --server-side-encryption aws:kms --ssekms-key-id store-key; [ $RC = 0 ] && record R "SSE-KMS writes work after the reinstall (fresh Kubernetes logins)" PASS ok || record R "SSE-KMS writes work after the reinstall" FAIL "$OUT"
 snap > "$WORK/snap3.txt"; diff -u "$WORK/snap1.txt" "$WORK/snap3.txt" >"$WORK/snapdiff3.txt" 2>&1 && record R "the managed state equals the state before the uninstall" PASS ok || record R "the managed state equals the state before the uninstall" FAIL "$(head -10 "$WORK/snapdiff3.txt" | scrub)"
 
 # ---------------------------------------------------------------- B2: drift
 sec "B2: the bootstrap never shortens, never changes a mode, only raises"
 latest_job() { K -n $NS get jobs --sort-by=.metadata.creationTimestamp -o name | grep -- '-bootstrap-[0-9a-f]\{8\}$' | tail -1; }
 wait_log() { local j=$1 pat=$2 t=${3:-150} end=$((SECONDS + ${3:-150})); while [ $SECONDS -lt $end ]; do K -n $NS logs "$j" --all-containers 2>&1 | grep -q "$pat" && return 0; sleep 4; done; return 1; }
-sed 's/locked-a, objectLock: {mode: COMPLIANCE, days: 1}/locked-a, objectLock: {mode: COMPLIANCE, days: 5}/' "$WORK/values-rustfs.yaml" > "$WORK/values-raise.yaml"
+sed 's/pam-recordings, objectLock: {mode: COMPLIANCE, days: 730}/pam-recordings, objectLock: {mode: COMPLIANCE, days: 900}/' "$WORK/values-rustfs.yaml" > "$WORK/values-raise.yaml"
 helm upgrade rustfs "$PKG" -n $NS -f "$WORK/values-raise.yaml" >>"$LOG" 2>&1
 j=$(latest_job); K -n $NS wait --for=condition=complete "$j" --timeout=300s >/dev/null 2>&1
-o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n' | grep -o '"duration":{[^}]*}'); echo "$o" | grep -q '"value":5' && record B2 "a longer declared retention is raised (1 -> 5 days)" PASS "$o" || record B2 "a longer declared retention is raised" FAIL "$o"
-sed 's/locked-a, objectLock: {mode: COMPLIANCE, days: 1}/locked-a, objectLock: {mode: COMPLIANCE, days: 2}/' "$WORK/values-rustfs.yaml" > "$WORK/values-shorten.yaml"
+o=$(rc_root bucket lock info s/pam-recordings --json | tr -d ' \n' | grep -o '"duration":{[^}]*}'); echo "$o" | grep -q '"value":900' && record B2 "a longer declared retention is raised (730 -> 900 days)" PASS "$o" || record B2 "a longer declared retention is raised" FAIL "$o"
+sed 's/pam-recordings, objectLock: {mode: COMPLIANCE, days: 730}/pam-recordings, objectLock: {mode: COMPLIANCE, days: 800}/' "$WORK/values-rustfs.yaml" > "$WORK/values-shorten.yaml"
 helm upgrade rustfs "$PKG" -n $NS -f "$WORK/values-shorten.yaml" >>"$LOG" 2>&1
 j=$(latest_job); wait_log "$j" 'never shortens a retention' 200 && record B2 "a shorter declared retention is refused loudly (DRIFT in the Job log)" PASS ok || record B2 "a shorter declared retention is refused loudly" FAIL "$(K -n $NS logs "$j" --all-containers --tail=12 2>&1 | tail -6)"
-o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n' | grep -o '"duration":{[^}]*}'); echo "$o" | grep -q '"value":5' && record B2 "the live retention is unchanged by the refused run" PASS "$o" || record B2 "the live retention is unchanged by the refused run" FAIL "$o"
-sed 's/locked-a, objectLock: {mode: COMPLIANCE, days: 1}/locked-a, objectLock: {mode: GOVERNANCE, days: 9}/' "$WORK/values-rustfs.yaml" > "$WORK/values-mode.yaml"
+o=$(rc_root bucket lock info s/pam-recordings --json | tr -d ' \n' | grep -o '"duration":{[^}]*}'); echo "$o" | grep -q '"value":900' && record B2 "the live retention is unchanged by the refused run" PASS "$o" || record B2 "the live retention is unchanged by the refused run" FAIL "$o"
+sed 's/pam-recordings, objectLock: {mode: COMPLIANCE, days: 730}/pam-recordings, objectLock: {mode: GOVERNANCE, days: 9}/' "$WORK/values-rustfs.yaml" > "$WORK/values-mode.yaml"
 helm upgrade rustfs "$PKG" -n $NS -f "$WORK/values-mode.yaml" >>"$LOG" 2>&1
 j=$(latest_job); wait_log "$j" 'never changes a mode' 200 && record B2 "a different mode is refused loudly" PASS ok || record B2 "a different mode is refused loudly" FAIL "$(K -n $NS logs "$j" --all-containers --tail=12 2>&1 | tail -6)"
-o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record B2 "the live mode is still COMPLIANCE" PASS ok || record B2 "the live mode is still COMPLIANCE" FAIL "$o"
-sed 's/^buckets:/buckets:\n  - {name: locked-c, objectLock: {mode: COMPLIANCE, days: 1}}/' "$WORK/values-raise.yaml" | sed '/^identities:/,$!b' > /dev/null
+o=$(rc_root bucket lock info s/pam-recordings --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record B2 "the live mode is still COMPLIANCE" PASS ok || record B2 "the live mode is still COMPLIANCE" FAIL "$o"
 helm upgrade rustfs "$PKG" -n $NS -f "$WORK/values-raise.yaml" >>"$LOG" 2>&1
 # removing an identity or a bucket from values removes nothing
 python3 - "$WORK/values-raise.yaml" "$WORK/values-removed.yaml" <<'PY'
 import sys,re
 s=open(sys.argv[1]).read()
-s=s.replace("  - {name: locked-b, objectLock: {mode: COMPLIANCE, days: 1}}\n","")
+s=s.replace("  - {name: audit-export, objectLock: {mode: COMPLIANCE, days: 730}}\n","")
 open(sys.argv[2],"w").write(s)
 PY
-helm upgrade rustfs "$PKG" -n $NS -f "$WORK/values-removed.yaml" >>"$LOG" 2>&1 || true
+helm upgrade rustfs "$PKG" -n $NS -f "$WORK/values-removed.yaml" >>"$LOG" 2>&1 && record B2 "helm upgrade with a bucket removed from values succeeded" PASS ok || record B2 "helm upgrade with a bucket removed from values succeeded" FAIL "see log"
 j=$(latest_job); K -n $NS wait --for=condition=complete "$j" --timeout=300s >/dev/null 2>&1
-as copier s3api head-bucket --bucket locked-b; [ $RC = 0 ] && record B2 "a bucket removed from values is left in place" PASS ok || record B2 "a bucket removed from values is left in place" FAIL "$OUT"
+as copier s3api head-bucket --bucket audit-export; [ $RC = 0 ] && record B2 "a bucket removed from values is left in place" PASS ok || record B2 "a bucket removed from values is left in place" FAIL "$OUT"
 
 DONE=1
 log "done"

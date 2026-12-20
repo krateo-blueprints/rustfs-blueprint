@@ -34,3 +34,15 @@ tests:
     set: {networkPolicy.enabled: false}
     asserts:
       - hasDocuments: {count: 0}
+  - it: adds the client peer each identity declares to the S3 ingress, as namespace AND pod
+    template: templates/networkpolicy.yaml
+    set:
+      identities:
+        - name: appender
+          secret: {name: appender-s3, namespace: ns1}
+          client: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ns1}}, podSelector: {matchLabels: {client: appender}}}
+          statements: [{actions: [s3:PutObject], objects: [{bucket: b}]}]
+    asserts:
+      - contains:
+          path: 'spec.ingress[0].from'
+          content: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ns1}}, podSelector: {matchLabels: {client: appender}}}
