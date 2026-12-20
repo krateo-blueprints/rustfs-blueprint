@@ -352,7 +352,7 @@ as verifier s3api list-buckets; record V "list-buckets as the verifier" INFO "rc
 
 # ---------------------------------------------------------------- L: the identity matrix and the locks
 sec "L: identity matrix, Object Lock, checksums, the root key"
-VID=$(K -n $NS_A exec c-writer -- aws s3api list-object-versions --bucket locked-a --prefix s/explicit --query 'Versions[0].VersionId' --output text 2>/dev/null)
+VID=$(K -n $NS_B exec c-copier -- aws s3api list-object-versions --bucket locked-a --prefix s/explicit --query 'Versions[0].VersionId' --output text 2>/dev/null)
 as writer s3api delete-object --bucket locked-a --key s/explicit --version-id "$VID"; denied && record L "writer cannot delete a version (no s3:DeleteObject)" PASS ok || record L "writer cannot delete a version" FAIL "rc=$RC $OUT"
 as writer s3api put-object-legal-hold --bucket locked-a --key s/explicit --legal-hold Status=ON; denied && record L "writer cannot set a legal hold" PASS ok || record L "writer cannot set a legal hold" FAIL "$OUT"
 as writer list-buckets 2>/dev/null; as writer s3api list-objects-v2 --bucket locked-a; denied && record L "writer cannot list (no s3:ListBucket)" PASS ok || record L "writer cannot list" FAIL "$OUT"
@@ -373,7 +373,7 @@ as writer s3api put-object --bucket locked-a --key c/bad --body /tmp/obj --check
 as copier s3api list-object-versions --bucket locked-a --prefix c/bad; echo "$OUT" | grep -q '"Key"' && record L "the rejected PUT left no object" FAIL "$OUT" || record L "the rejected PUT left no object" PASS ok
 # root cannot break COMPLIANCE or a legal hold: run rc inside a store pod, the credential never leaves the pod
 rc_root() { K -n $NS exec -c rustfs rustfs-0 -- sh -c 'RC_HOST_s="http://$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY@127.0.0.1:9000" RC_CONFIG_DIR=/tmp/rc /usr/bin/rc "$@"' rc "$@" 2>&1; }
-HVID=$(K -n $NS_A exec c-writer -- aws s3api list-object-versions --bucket locked-a --prefix s/default --query 'Versions[0].VersionId' --output text 2>/dev/null)
+HVID=$(K -n $NS_B exec c-copier -- aws s3api list-object-versions --bucket locked-a --prefix s/default --query 'Versions[0].VersionId' --output text 2>/dev/null)
 o=$(rc_root rm "s/locked-a/s/explicit" --version-id "$VID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record L "root cannot delete a COMPLIANCE version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a COMPLIANCE version" FAIL "$o"
 o=$(rc_root rm "s/locked-a/s/explicit" --version-id "$VID" --bypass); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record L "root cannot delete with the governance bypass flag" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete with the bypass" FAIL "$o"
 o=$(rc_root rm "s/locked-a/s/default" --version-id "$HVID"); echo "$o" | grep -qiE 'lock|retention|hold|denied|forbid|protected|WORM|fail' && record L "root cannot delete a legal-hold version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a legal-hold version" FAIL "$o"
@@ -383,7 +383,7 @@ o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep 
 o=$(rc_root bucket encryption info s/locked-a); echo "$o" | grep -q store-key && record L "the bucket default encryption is SSE-KMS with the key, read back" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)" || record L "the bucket default encryption" FAIL "$o"
 # the root key is referenced only by the store pods and the bootstrap pods
 refs=$(K get pods -A -o json | jq -r '.items[] | select([.spec.containers[]?, .spec.initContainers[]?] | map(.env // [] | map(.valueFrom.secretKeyRef.name // empty)) | flatten | index("rustfs-root")) | .metadata.name' | grep -vE '^rustfs-[0-3]$|^rustfs-bootstrap-' )
-vref=$(K get pods -A -o json | jq -r '.items[] | select(.spec.volumes // [] | map(.secret.secretName // empty) | index("rustfs-root")) | .metadata.name')
+vref=$(K get pods -A -o json | jq -r '.items[] | select(.spec.volumes // [] | map(.secret.secretName // empty) | index("rustfs-root")) | .metadata.name' | grep -vE '^rustfs-bootstrap-|^rustfs-[0-3]$')
 envfrom=$(K get pods -A -o json | jq -r '.items[] | select([.spec.containers[]?] | map(.envFrom // [] | map(.secretRef.name // empty)) | flatten | index("rustfs-root")) | .metadata.name' | grep -vE '^rustfs-[0-3]$')
 expect L "the root Secret is referenced only by the store pods and the bootstrap pods" $([ -z "$refs$vref$envfrom" ] && echo 1 || echo 0) "other referrers: $refs $vref $envfrom"
 bs=$(K -n $NS get pod -l app.kubernetes.io/component=bootstrap -o json | jq -r '.items[0].spec | [(.containers[] | select(.name=="reconcile") | .volumeMounts[].mountPath), (.initContainers[]? | select(.name=="identity-secrets") | (.env // [] | map(.name) | join(",")))] | join(" ")' 2>/dev/null)
