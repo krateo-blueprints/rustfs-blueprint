@@ -13,7 +13,7 @@ consumers:
     serviceAccount: rustfs
     namespace: store
     policy:
-      operations: [encrypt, decrypt, rewrap]
+      operations: [encrypt, decrypt]
       keys: [store-key, rustfs-internal-kms-probe]
       listKeys: true
       kv:

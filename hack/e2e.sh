@@ -371,7 +371,7 @@ o=$(rc_root rm "s/locked-a/s/explicit" --version-id "$VID" --bypass); echo "$o" 
 o=$(rc_root rm "s/locked-a/s/default" --version-id "$HVID"); echo "$o" | grep -qiE 'lock|retention|hold|denied|forbid|protected|WORM|fail' && record L "root cannot delete a legal-hold version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a legal-hold version" FAIL "$o"
 as copier s3api get-object --bucket locked-a --key s/explicit /tmp/x; [ $RC = 0 ] && record L "the objects stay readable after the delete attempts" PASS ok || record L "the objects stay readable" FAIL "$OUT"
 o=$(rc_root rb "s/locked-a" --force 2>&1 | head -3); record L "root cannot delete a non-empty locked bucket" INFO "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)"; K -n $NS exec rustfs-0 -- true >/dev/null 2>&1
-o=$(rc_root lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record L "the bucket default retention is COMPLIANCE, read back" PASS "$(echo "$o" | grep -o '"duration":{[^}]*}')" || record L "the bucket default retention is COMPLIANCE" FAIL "$o"
+o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record L "the bucket default retention is COMPLIANCE, read back" PASS "$(echo "$o" | grep -o '"duration":{[^}]*}')" || record L "the bucket default retention is COMPLIANCE" FAIL "$o"
 o=$(rc_root bucket encryption info s/locked-a); echo "$o" | grep -q store-key && record L "the bucket default encryption is SSE-KMS with the key, read back" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)" || record L "the bucket default encryption" FAIL "$o"
 # the root key is referenced only by the store pods and the bootstrap pods
 refs=$(K get pods -A -o json | jq -r '.items[] | select([.spec.containers[]?, .spec.initContainers[]?] | map(.env // [] | map(.valueFrom.secretKeyRef.name // empty)) | flatten | index("rustfs-root")) | .metadata.name' | grep -vE '^rustfs-[0-3]$|^rustfs-bootstrap-' )
@@ -412,7 +412,7 @@ r=$(nc_from_store "$(K -n $NS_A get pod np-client -o jsonpath='{.status.podIP}')
 # ---------------------------------------------------------------- B: bootstrap idempotence
 sec "B: the bootstrap is idempotent"
 snap() { # a deterministic text snapshot of what the bootstrap manages
-  { for b in locked-a locked-b; do echo "lock $b: $(rc_root lock info s/$b --json | tr -d ' \n' | grep -o '"object_lock_enabled":[a-z]*,.*"default_retention":{[^}]*}[^}]*}')"; echo "enc $b: $(rc_root bucket encryption info s/$b | tr '\n' ' ')"; done
+  { for b in locked-a locked-b; do echo "lock $b: $(rc_root bucket lock info s/$b --json | tr -d ' \n' | grep -o '"object_lock_enabled":[a-z]*,.*"default_retention":{[^}]*}[^}]*}')"; echo "enc $b: $(rc_root bucket encryption info s/$b | tr '\n' ' ')"; done
     echo "policies: $(rc_root admin policy list s | sort | tr '\n' ' ')"
     for id in writer reader holder verifier copier; do echo "pol-$id: $(rc_root admin policy info s pol-$id | tr -d ' \n')"; done
     echo "users: $(rc_root admin user list s | sort | tr '\n' ' ')"
@@ -464,7 +464,7 @@ as reader s3api get-object --bucket locked-a --key s/explicit /tmp/out2.bin; sha
 expect R "the encrypted object reads back identical (the KMS side survived too)" $([ "$sha1" = "$sha2" ] && echo 1 || echo 0) "sha ${sha2:0:12}"
 as copier s3api get-object-retention --bucket locked-a --key s/explicit; [ "$(echo "$OUT" | tr -d ' \n')" = "$(cat "$WORK/ret1.txt")" ] && record R "the object's COMPLIANCE retention (mode and date) is unchanged" PASS "$(cat "$WORK/ret1.txt" | cut -c1-90)" || record R "the object's COMPLIANCE retention unchanged" FAIL "$OUT"
 as copier s3api get-object-legal-hold --bucket locked-a --key s/default; [ "$(echo "$OUT" | tr -d ' \n')" = "$(cat "$WORK/lh1.txt")" ] && record R "the legal hold is unchanged" PASS ok || record R "the legal hold is unchanged" FAIL "$OUT"
-o=$(rc_root lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record R "the bucket default retention is still COMPLIANCE" PASS ok || record R "the bucket default retention" FAIL "$o"
+o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record R "the bucket default retention is still COMPLIANCE" PASS ok || record R "the bucket default retention" FAIL "$o"
 o=$(rc_root rm "s/locked-a/s/explicit" --version-id "$VID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record R "after the reinstall root still cannot delete the COMPLIANCE version" PASS ok || record R "after the reinstall root still cannot delete" FAIL "$o"
 as writer s3api put-object --bucket locked-a --key r/after --body /tmp/obj2 --sse aws:kms --sse-kms-key-id store-key; [ $RC = 0 ] && record R "SSE-KMS writes work after the reinstall (fresh Kubernetes logins)" PASS ok || record R "SSE-KMS writes work after the reinstall" FAIL "$OUT"
 snap > "$WORK/snap3.txt"; diff -u "$WORK/snap1.txt" "$WORK/snap3.txt" >"$WORK/snapdiff3.txt" 2>&1 && record R "the managed state equals the state before the uninstall" PASS ok || record R "the managed state equals the state before the uninstall" FAIL "$(head -10 "$WORK/snapdiff3.txt" | scrub)"
@@ -476,15 +476,15 @@ wait_log() { local j=$1 pat=$2 t=${3:-150} end=$((SECONDS + ${3:-150})); while [
 sed 's/locked-a, objectLock: {mode: COMPLIANCE, days: 1}/locked-a, objectLock: {mode: COMPLIANCE, days: 5}/' "$WORK/values-rustfs.yaml" > "$WORK/values-raise.yaml"
 helm upgrade rustfs "$PKG" -n $NS -f "$WORK/values-raise.yaml" >>"$LOG" 2>&1
 j=$(latest_job); K -n $NS wait --for=condition=complete "$j" --timeout=300s >/dev/null 2>&1
-o=$(rc_root lock info s/locked-a --json | tr -d ' \n' | grep -o '"duration":{[^}]*}'); echo "$o" | grep -q '"value":5' && record B2 "a longer declared retention is raised (1 -> 5 days)" PASS "$o" || record B2 "a longer declared retention is raised" FAIL "$o"
+o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n' | grep -o '"duration":{[^}]*}'); echo "$o" | grep -q '"value":5' && record B2 "a longer declared retention is raised (1 -> 5 days)" PASS "$o" || record B2 "a longer declared retention is raised" FAIL "$o"
 sed 's/locked-a, objectLock: {mode: COMPLIANCE, days: 1}/locked-a, objectLock: {mode: COMPLIANCE, days: 2}/' "$WORK/values-rustfs.yaml" > "$WORK/values-shorten.yaml"
 helm upgrade rustfs "$PKG" -n $NS -f "$WORK/values-shorten.yaml" >>"$LOG" 2>&1
 j=$(latest_job); wait_log "$j" 'never shortens a retention' 200 && record B2 "a shorter declared retention is refused loudly (DRIFT in the Job log)" PASS ok || record B2 "a shorter declared retention is refused loudly" FAIL "$(K -n $NS logs "$j" --all-containers --tail=12 2>&1 | tail -6)"
-o=$(rc_root lock info s/locked-a --json | tr -d ' \n' | grep -o '"duration":{[^}]*}'); echo "$o" | grep -q '"value":5' && record B2 "the live retention is unchanged by the refused run" PASS "$o" || record B2 "the live retention is unchanged by the refused run" FAIL "$o"
+o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n' | grep -o '"duration":{[^}]*}'); echo "$o" | grep -q '"value":5' && record B2 "the live retention is unchanged by the refused run" PASS "$o" || record B2 "the live retention is unchanged by the refused run" FAIL "$o"
 sed 's/locked-a, objectLock: {mode: COMPLIANCE, days: 1}/locked-a, objectLock: {mode: GOVERNANCE, days: 9}/' "$WORK/values-rustfs.yaml" > "$WORK/values-mode.yaml"
 helm upgrade rustfs "$PKG" -n $NS -f "$WORK/values-mode.yaml" >>"$LOG" 2>&1
 j=$(latest_job); wait_log "$j" 'never changes a mode' 200 && record B2 "a different mode is refused loudly" PASS ok || record B2 "a different mode is refused loudly" FAIL "$(K -n $NS logs "$j" --all-containers --tail=12 2>&1 | tail -6)"
-o=$(rc_root lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record B2 "the live mode is still COMPLIANCE" PASS ok || record B2 "the live mode is still COMPLIANCE" FAIL "$o"
+o=$(rc_root bucket lock info s/locked-a --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record B2 "the live mode is still COMPLIANCE" PASS ok || record B2 "the live mode is still COMPLIANCE" FAIL "$o"
 sed 's/^buckets:/buckets:\n  - {name: locked-c, objectLock: {mode: COMPLIANCE, days: 1}}/' "$WORK/values-raise.yaml" | sed '/^identities:/,$!b' > /dev/null
 helm upgrade rustfs "$PKG" -n $NS -f "$WORK/values-raise.yaml" >>"$LOG" 2>&1
 # removing an identity or a bucket from values removes nothing
