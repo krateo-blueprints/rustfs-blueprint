@@ -428,7 +428,7 @@ expect L "the root Secret is referenced only by the store pods and the bootstrap
 bs=$(K -n $NS get pod -l app.kubernetes.io/component=bootstrap -o json | jq -r '.items[0].spec | [(.containers[] | select(.name=="reconcile") | .volumeMounts[].mountPath), (.initContainers[]? | select(.name=="identity-secrets") | (.env // [] | map(.name) | join(",")))] | join(" ")' 2>/dev/null)
 expect L "the bootstrap's root-key container has no API token mounted" $(echo "$bs" | grep -q serviceaccount && echo 0 || echo 1) "$bs"
 o=$(K get secrets -A -o json | jq -r '.items[] | select(.data.AWS_SECRET_ACCESS_KEY != null) | .metadata.namespace + "/" + .metadata.name' | sort | tr '\n' ' ')
-expect L "S3 identity Secrets exist only in the declared namespaces" $([ "$o" = "$NS_A/holder-s3 $NS_A/reader-s3 $NS_A/recorder-s3 $NS_B/copier-s3 $NS_B/verifier-s3 " ] && echo 1 || echo 0) "$o"
+expect L "S3 identity Secrets exist only in the declared namespaces" $([ "$o" = "$NS_A/holder-s3 $NS_A/reader-s3 $NS_A/recorder-s3 $NS_B/copier-s3 $NS_B/scoped-s3 $NS_B/verifier-s3 $NS_B/writer-s3 " ] && echo 1 || echo 0) "$o"
 
 # ---------------------------------------------------------------- N: NetworkPolicy
 sec "N: NetworkPolicy"
