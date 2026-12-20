@@ -430,6 +430,50 @@ diff -u "$WORK/snap1.txt" "$WORK/snap2.txt" >"$WORK/snapdiff.txt" 2>&1 && record
 grep -q 'already in place' "$WORK/rerun-2.log" && grep -q 'exists, reused' "$WORK/rerun-2.log" && record B "re-run reports 'already in place' and 'exists, reused' (no creation)" PASS ok || record B "re-run reports no creation" FAIL "$(tail -12 "$WORK/rerun-2.log")"
 as writer s3api head-object --bucket locked-a --key s/explicit; [ $RC = 0 ] && record B "identities still authenticate with their first Secrets" PASS ok || record B "identities still authenticate" FAIL "$OUT"
 
+# ---------------------------------------------------------------- X: no secret in any argv or environ of the bootstrap pod
+sec "X: no credential in the argv or the environment of any process of the bootstrap pod"
+# The sampler runs INSIDE the reconcile container while the Job works: it reads every /proc/<pid>/cmdline and
+# /proc/<pid>/environ in a tight loop and matches them against the secret values (given on stdin, kept in a file,
+# never in an argument list). Controls: it must also SEE the curl (aws-sigv4) and rc processes, or the run proves
+# nothing (INSTR). The control words are built from fragments so the sampler's own command line does not contain them.
+SAMPLER='
+cat > /tmp/pat; p1=--aws-; p2=sigv4; r1=/usr/bin/r; r2=c; n=0; sawc=0; sawr=0; leak=0
+while [ $n -lt 4000 ]; do
+  n=$((n+1))
+  data=$(cat /proc/[0-9]*/cmdline /proc/[0-9]*/environ 2>/dev/null | tr "\000" "\n")
+  case "$data" in *"$p1$p2"*) [ $sawc = 0 ] && echo "SAW_CURL n=$n"; sawc=1;; esac
+  case "$data" in *"$r1$r2 "*|*"$r1$r2"*) [ $sawr = 0 ] && echo "SAW_RC n=$n"; sawr=1;; esac
+  if printf "%s\n" "$data" | grep -aqFf /tmp/pat; then [ $leak = 0 ] && echo "LEAK n=$n"; leak=1; fi
+  [ $((n % 300)) = 0 ] && echo "TICK n=$n"
+done
+'
+pat_input() { { K -n $NS get secret rustfs-root -o jsonpath='{.data.RUSTFS_SECRET_KEY}' | base64 -d; echo
+  for ns_id in $NS_A/writer $NS_A/reader $NS_A/holder $NS_B/verifier $NS_B/copier; do K -n "${ns_id%/*}" get secret "${ns_id#*/}-s3" -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d; echo; done; }; }
+patcount=$(pat_input | grep -c .); [ "$patcount" = 6 ] && record X "6 secret values to look for (root + 5 identities)" PASS "$patcount" || record X "6 secret values to look for" INSTR "got $patcount"
+got_both=0
+for attempt in 1 2 3; do
+  K -n $NS delete job xscan-$attempt --ignore-not-found >/dev/null 2>&1
+  K -n $NS create job xscan-$attempt --from=cronjob/rustfs-bootstrap-periodic >/dev/null 2>&1
+  pod=""; end=$((SECONDS+120))
+  while [ $SECONDS -lt $end ]; do
+    pod=$(K -n $NS get pod -l job-name=xscan-$attempt -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    [ -n "$pod" ] && K -n $NS get pod "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="reconcile")].state.running}' 2>/dev/null | grep -q startedAt && break
+    sleep 0.3
+  done
+  pat_input | K -n $NS exec -i "$pod" -c reconcile -- sh -c "$SAMPLER" > "$WORK/xscan-$attempt.out" 2>&1
+  K -n $NS wait --for=condition=complete job/xscan-$attempt --timeout=300s >/dev/null 2>&1 || record X "scan job $attempt completed" FAIL "$(K -n $NS logs job/xscan-$attempt --all-containers --tail=10 2>&1 | tail -5)"
+  grep -q SAW_CURL "$WORK/xscan-$attempt.out" && grep -q SAW_RC "$WORK/xscan-$attempt.out" && sawboth=1 || sawboth=0
+  if grep -q '^LEAK' "$WORK/xscan-$attempt.out"; then record X "a secret value was found in a process argv or environ (attempt $attempt)" FAIL "$(grep -E '^(LEAK|SAW)' "$WORK/xscan-$attempt.out" | tr '\n' ' ')"; fi
+  log "scan attempt $attempt: $(grep -E '^(SAW|LEAK|TICK)' "$WORK/xscan-$attempt.out" | tail -4 | tr '\n' ' ')"
+  [ "$sawboth" = 1 ] && { got_both=1; break; }
+done
+if [ "$got_both" = 1 ]; then
+  grep -q '^LEAK' "$WORK"/xscan-*.out || record X "no root or identity secret value in any cmdline or environ of the bootstrap pod, while curl (--aws-sigv4) and rc were observed running" PASS "attempt $attempt"
+else
+  record X "the sampler observed both the curl and the rc processes" INSTR "never saw both in 3 attempts: nothing can be concluded from the scan"
+fi
+K -n $NS get pod -l job-name=xscan-1 -o json 2>/dev/null | jq -e '[.items[].spec | (.containers[], .initContainers[]?) | (.env // [])[] | select(.valueFrom.secretKeyRef != null)] | length == 0' >/dev/null && record X "no container of the bootstrap pod has a secretKeyRef env" PASS ok || record X "no container of the bootstrap pod has a secretKeyRef env" FAIL "found"
+
 # ---------------------------------------------------------------- R: uninstall keeps, reinstall sees the same
 sec "R: uninstall and reinstall"
 as copier s3api list-object-versions --bucket locked-a --query 'Versions[].[Key,VersionId,ETag]' --output text; echo "$OUT" | sort > "$WORK/versions1.txt"

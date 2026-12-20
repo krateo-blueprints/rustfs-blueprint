@@ -64,7 +64,16 @@ tests:
       - notContains:
           path: 'spec.template.spec.containers[0].volumeMounts'
           content: {name: kube-api-access, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
-      - equal: {path: 'spec.template.spec.containers[0].env[4].valueFrom.secretKeyRef', value: {name: rustfs-root, key: RUSTFS_SECRET_KEY}}
+      - contains:
+          path: 'spec.template.spec.volumes'
+          content: {name: root-secret, secret: {secretName: rustfs-root, defaultMode: 288}}
+      - contains:
+          path: 'spec.template.spec.containers[0].volumeMounts'
+          content: {name: root-secret, mountPath: /root-secret, readOnly: true}
+      - contains:
+          path: 'spec.template.spec.volumes'
+          content: {name: priv, emptyDir: {medium: Memory, sizeLimit: 4Mi}}
+      - equal: {path: 'spec.template.spec.securityContext.fsGroup', value: 10001}
       - notExists: {path: 'spec.template.spec.initContainers[0].env[?(@.name=="ROOT_SK")]'}
   - it: runs the server image by digest, the same bytes as the store
     template: templates/bootstrap-job.yaml

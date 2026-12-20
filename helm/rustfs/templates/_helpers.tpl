@@ -100,6 +100,7 @@ securityContext:
   runAsNonRoot: true
   runAsUser: 10001
   runAsGroup: 10001
+  fsGroup: 10001
   seccompProfile: {type: RuntimeDefault}
 initContainers:
   # Gets or creates the identity Secrets. Holds the API token; does NOT hold the root credential.
@@ -131,10 +132,6 @@ containers:
       - {name: ENDPOINT_HOST, value: "{{ $fn }}-svc.{{ .Release.Namespace }}.svc.cluster.local:9000"}
       - {name: WAIT, value: {{ .Values.bootstrap.waitTimeoutSeconds | quote }}}
       - {name: HOME, value: /tmp}
-      - name: ROOT_AK
-        valueFrom: {secretKeyRef: {name: {{ include "rfbp.rootSecret" . | quote }}, key: RUSTFS_ACCESS_KEY}}
-      - name: ROOT_SK
-        valueFrom: {secretKeyRef: {name: {{ include "rfbp.rootSecret" . | quote }}, key: RUSTFS_SECRET_KEY}}
     securityContext:
       {{- include "rfbp.containerSecurity" . | nindent 6 }}
     {{- with .Values.bootstrap.resources }}
@@ -145,6 +142,8 @@ containers:
       - {name: config, mountPath: /config, readOnly: true}
       - {name: work, mountPath: /work, readOnly: true}
       - {name: tmp, mountPath: /tmp}
+      - {name: priv, mountPath: /priv}
+      - {name: root-secret, mountPath: /root-secret, readOnly: true}
 volumes:
   - name: config
     configMap: {name: {{ $fn }}-bootstrap, defaultMode: 365}
@@ -152,5 +151,11 @@ volumes:
     emptyDir: {medium: Memory, sizeLimit: 8Mi}
   - name: tmp
     emptyDir: {sizeLimit: 32Mi}
+  # the credential files rc and curl read (mode 0600, memory backed, gone with the pod)
+  - name: priv
+    emptyDir: {medium: Memory, sizeLimit: 4Mi}
+  # the root credential as FILES, never as environment: 0440 with the pod's fsGroup, so only this container's group reads it
+  - name: root-secret
+    secret: {secretName: {{ include "rfbp.rootSecret" . | quote }}, defaultMode: 288}
   - {{- include "rfbp.kubeApiVolume" . | nindent 4 }}
 {{- end -}}

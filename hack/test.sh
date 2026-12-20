@@ -51,7 +51,14 @@ printf 'AWS_SECRET_ACCESS_KEY: abcdefghijklmnopqrstuvwxyz0123\n' > "$out/p2.yaml
 r=$(scan "$out/full.yaml"); [ -z "$r" ] || { echo "FAIL: $r"; exit 1; }
 echo "clean"
 echo "== the scripts never trace and never echo a secret"
-if grep -nE 'set -x|set -o xtrace|echo[^|]*(ROOT_SK|USER_SK|\.sk|ROOT_AK)|printf[^|]*(ROOT_SK|USER_SK)|--from-literal|--secret-key |secretKey=' "$here"/helm/rustfs/files/*.sh; then echo "FAIL: a script traces or prints a secret"; exit 1; fi
+# no credential reaches a bootstrap container through the environment: no secretKeyRef, no envFrom, in the Job or the CronJob
+for f in helm/rustfs/ci/values-full.yaml; do
+  rendered=$(helm template rfbp "$c" -f "$here/$f" -s templates/bootstrap-job.yaml) || { echo "FAIL: bootstrap does not render"; exit 1; }
+  printf '%s\n' "$rendered" | grep -nE 'secretKeyRef|secretRef|envFrom|RUSTFS_SECRET_KEY|ROOT_SK|USER_SK' && { echo "FAIL: a bootstrap container takes a credential from the environment"; exit 1; }
+  printf '%s\n' "$rendered" | grep -q 'name: root-secret' || { echo "FAIL: the bootstrap does not mount the root Secret as a file (control)"; exit 1; }
+done
+echo "bootstrap containers take no credential from the environment (control: the file mount is present)"
+if grep -nE 'set -x|set -o xtrace|echo[^|]*(ROOT_SK|USER_SK|\.sk|ROOT_AK)|--from-literal|--secret-key |secretKey=' "$here"/helm/rustfs/files/*.sh; then echo "FAIL: a script traces or prints a secret"; exit 1; fi
 echo "clean"
 echo "== shell syntax of the scripts"
 for f in "$here"/helm/rustfs/files/*.sh; do sh -n "$f"; done; echo ok

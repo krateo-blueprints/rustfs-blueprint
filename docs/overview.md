@@ -40,5 +40,10 @@ timestamp: 2026-12-20T00:00:00+00:00
 - **Bootstrap.** One immutable Job per distinct configuration (its name carries a hash). Step one (kubectl image)
   gets or creates each identity's Secret and holds the API token but not the root key. Step two (the server image,
   which bundles the `rc` CLI) holds the root key but no API token. They share a memory-backed volume.
+  No credential is in any process argument or environment: the root Secret is mounted as a file (mode 0440, pod
+  fsGroup), turned into a 0600 `rc` config and a 0600 curl `-K` file on a memory volume; a user's secret key reaches the
+  admin API as a request body file (`curl --aws-sigv4 --data-binary @file`, signed with the root key) and the file is
+  deleted after the call, because the bundled `rc` 0.1.38 only accepts a user secret as a positional argument. The e2e
+  samples `/proc/*/cmdline` and `environ` of the running Job for every secret value.
 - **Network.** One NetworkPolicy on the store pods. Egress is explicit address blocks: on a post-DNAT dataplane
   (Calico) these are pod addresses, not Service addresses.
