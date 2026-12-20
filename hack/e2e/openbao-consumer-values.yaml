@@ -1,3 +1,8 @@
+# Key names as of the openbao consumers branch (transit.disableUpsert, kv.*, consumers[].policy.listKeys/kv).
+# Verify against the exact commit passed in OPENBAO_DIR before reading any e2e result.
+kv:
+  enabled: true
+  mount: secret
 transit:
   disableUpsert: true
   keys:
@@ -11,6 +16,6 @@ consumers:
       operations: [encrypt, decrypt, rewrap]
       keys: [store-key, rustfs-internal-kms-probe]
       listKeys: true
-    kv:
-      mount: secret
-      paths: [rustfs/kms/transit-metadata/*]
+      kv:
+        - {path: rustfs/kms/transit-metadata/store-key, capabilities: [create, read, update]}
+        - {path: rustfs/kms/transit-metadata/rustfs-internal-kms-probe, capabilities: [create, read, update]}
