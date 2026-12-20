@@ -1,0 +1,25 @@
+# RETRACTED VERSIONS OF THIS REPOSITORY'S CHARTS. AN EMPTY LIST DECLARES THE CHANNEL.
+#
+# WHAT `retracted: []` CLAIMS. That this repository HAS a retraction channel and that nothing is listed in it.
+# A pinning consumer (installer's pin gate) fetches this file from the root of the default branch and refuses a
+# pin on any version listed here. An ABSENT file means "no information"; a consumer cannot tell that from
+# "nothing retracted", so the file exists on purpose.
+#
+# WHAT IT DOES NOT CLAIM. It is not a historical guarantee: this repository has published nothing yet, so there is
+# nothing to retract. It records only that none is declared here now.
+#
+# SCOPE. This repository publishes ONE chart, `rustfs`, built from `helm/rustfs/` and pushed to
+# `oci://ghcr.io/krateo-blueprints/charts`, with `index_channel: operators`. An entry can only concern that chart.
+#
+# THE ENTRY SCHEMA, for whoever adds the first real entry. Each entry carries:
+#
+#   - version: X              # EITHER a single version ...
+#     versions: [X, Y, Z]     # ... OR an explicit list -- NEVER both, and NEITHER may be empty.
+#     charts: [rustfs]
+#     use: W                  # the version to pin INSTEAD
+#     reason: >-              # what was MEASURED (which behaviour, on which version, how), then, separately,
+#                             # what is only believed to follow from it
+#
+# A RANGE IS WRITTEN AS THE EXPLICIT LIST OF ITS VERSIONS, never as bounds. DO NOT LIST A VERSION MERELY BECAUSE IT
+# WAS SUPERSEDED: this list is for versions that must not be pinned, not for old ones.
+retracted: []

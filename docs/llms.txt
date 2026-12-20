@@ -1,0 +1,18 @@
+# rustfs-blueprint
+
+Krateo blueprint wrapping the upstream RustFS Helm chart (1.1.0, vendored). Published to
+oci://ghcr.io/krateo-blueprints/charts/rustfs on the operators channel.
+
+## Shape
+- helm/rustfs/ holds the chart: Chart.yaml, Chart.lock, charts/rustfs-1.1.0.tgz, values.yaml, values.schema.json, templates/.
+- values.schema.json is closed, has no default keyword and no root required; `rustfs` is the open upstream passthrough.
+- Distributed mode only, at least 4 replicas, SSE-KMS through OpenBao with Kubernetes auth, no static token.
+
+## Files
+- docs/overview.md
+- docs/usage.md
+- docs/configuration.md
+- docs/release.md
+- helm/rustfs/values.schema.json
+- hack/check-vendored.sh
+- hack/e2e.sh

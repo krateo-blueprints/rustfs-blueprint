@@ -1,0 +1,86 @@
+suite: guards refuse unsafe combinations
+templates:
+  - templates/storageclass.yaml
+values:
+  - ../ci/values-full.yaml
+release:
+  name: rs
+  namespace: store
+tests:
+  - it: refuses a render without an OpenBao address
+    set: {rustfs.config.rustfs.kms.vault.vault_address: ""}
+    asserts:
+      - failedTemplate: {errorPattern: "https:// OpenBao address"}
+  - it: refuses a plain http OpenBao address
+    set: {rustfs.config.rustfs.kms.vault.vault_address: "http://bao:8200"}
+    asserts:
+      - failedTemplate: {errorPattern: "https://"}
+  - it: refuses a static vault token
+    set: {rustfs.config.rustfs.kms.vault.vault_token: "s.abc"}
+    asserts:
+      - failedTemplate: {errorPattern: "vault_token is refused"}
+  - it: refuses a missing Kubernetes role
+    set:
+      rustfs.extraEnv:
+        - {name: RUSTFS_KMS_VAULT_CA_CERT, value: /etc/openbao-ca/ca.crt}
+    asserts:
+      - failedTemplate: {errorPattern: "RUSTFS_KMS_VAULT_KUBERNETES_ROLE"}
+  - it: refuses a missing key
+    set: {rustfs.config.rustfs.kms.vault.default_key: ""}
+    asserts:
+      - failedTemplate: {errorPattern: "default_key"}
+  - it: refuses KMS off
+    set: {rustfs.config.rustfs.kms.enabled: false}
+    asserts:
+      - failedTemplate: {errorPattern: "kms.enabled must be true"}
+  - it: refuses standalone mode
+    set: {rustfs.mode.standalone.enabled: true}
+    asserts:
+      - failedTemplate: {errorPattern: "standalone"}
+  - it: refuses the console
+    set: {rustfs.config.rustfs.console_enable: "true"}
+    asserts:
+      - failedTemplate: {errorPattern: "console_enable"}
+  - it: refuses an ingress
+    set: {rustfs.ingress.enabled: true}
+    asserts:
+      - failedTemplate: {errorPattern: "ingress"}
+  - it: refuses a root credential from values
+    set: {rustfs.secret.rustfs.access_key: abc}
+    asserts:
+      - failedTemplate: {errorPattern: "never comes from values"}
+  - it: refuses insecure defaults
+    set: {rustfs.secret.allowInsecureDefaults: true}
+    asserts:
+      - failedTemplate: {errorPattern: "never comes from values"}
+  - it: refuses the NetworkPolicy without DNS blocks
+    set: {networkPolicy.egress.dns: []}
+    asserts:
+      - failedTemplate: {errorPattern: "egress.dns is empty"}
+  - it: refuses the NetworkPolicy without OpenBao blocks
+    set: {networkPolicy.egress.openbao: []}
+    asserts:
+      - failedTemplate: {errorPattern: "egress.openbao is empty"}
+  - it: accepts the NetworkPolicy off without egress blocks
+    set: {networkPolicy.enabled: false, networkPolicy.egress.dns: [], networkPolicy.egress.openbao: []}
+    asserts:
+      - hasDocuments: {count: 1}
+  - it: refuses a bucket with days and years
+    set:
+      buckets:
+        - {name: bad-bucket, objectLock: {mode: COMPLIANCE, days: 1, years: 1}}
+    asserts:
+      - failedTemplate: {errorPattern: "days or years"}
+  - it: refuses a bucket with no retention amount
+    set:
+      buckets:
+        - {name: bad-bucket, objectLock: {mode: COMPLIANCE}}
+    asserts:
+      - failedTemplate: {errorPattern: "needs days or years"}
+  - it: refuses a duplicate identity
+    set:
+      identities:
+        - {name: dup, secret: {name: a, namespace: ns1}, statements: [{actions: [s3:GetObject], objects: [{bucket: b}]}]}
+        - {name: dup, secret: {name: b, namespace: ns1}, statements: [{actions: [s3:GetObject], objects: [{bucket: b}]}]}
+    asserts:
+      - failedTemplate: {errorPattern: "declared twice"}

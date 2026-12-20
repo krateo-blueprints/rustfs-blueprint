@@ -1,0 +1,135 @@
+# Installs the upstream rustfs chart 1.1.0 (vendored under charts/) as a distributed S3 object store with
+# Object Lock and SSE-KMS through the platform OpenBao, and adds what upstream does not have: a
+# Retain StorageClass, the in-cluster root credential, declarative buckets and identities with one Secret
+# each, and a NetworkPolicy.
+#
+# Every key under `rustfs:` is the UPSTREAM chart's own key. The wrapper cannot derive subchart values from
+# its own, so the KMS wiring lives under `rustfs:` and the wrapper's templates read it back.
+#
+# The values below that are empty are the ones the installer must supply (the render refuses without them,
+# see templates/_guards.tpl): the OpenBao address, the SSE-KMS key, the OpenBao Kubernetes-auth role.
+rustfs:
+  # Fixed names (Service rustfs-svc, StatefulSet rustfs, ServiceAccount rustfs): one release per namespace.
+  fullnameOverride: rustfs
+  # Distributed only. The upstream pod anti-affinity below is REQUIRED, so N replicas need N nodes.
+  replicaCount: 4
+  # One drive per pod. Immutable after the first install (upstream volumeClaimTemplates).
+  drivesPerNode: 1
+  image:
+    rustfs:
+      repository: rustfs/rustfs
+      tag: "1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620"
+    initImage:
+      repository: busybox
+      tag: "stable@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+  mode:
+    standalone:
+      enabled: false
+    distributed:
+      enabled: true
+  # The root credential is generated in-cluster by the root-secret Job. It is never a value.
+  secret:
+    existingSecret: rustfs-root
+  serviceAccount:
+    create: true
+    automount: true
+    name: rustfs
+  ingress:
+    enabled: false
+  gatewayApi:
+    enabled: false
+  config:
+    rustfs:
+      console_enable: "false"
+      obs_log_directory: ""
+      kms:
+        enabled: true
+        type: vault
+        vault:
+          vault_backend: vault-transit
+          vault_address: ""
+          vault_token: ""
+          vault_mount_path: transit
+          default_key: ""
+  # Kubernetes authentication to OpenBao: the pod's ServiceAccount is the identity, no token is distributed.
+  # RUSTFS_KMS_VAULT_KUBERNETES_ROLE must be the OpenBao consumer role (consumer-<name>) bound to
+  # ServiceAccount `rustfs` in this namespace; the CA comes from the ConfigMap the openbao chart publishes.
+  extraEnv:
+    - name: RUSTFS_KMS_VAULT_KUBERNETES_ROLE
+      value: ""
+    - name: RUSTFS_KMS_VAULT_CA_CERT
+      value: /etc/openbao-ca/ca.crt
+  extraVolumes:
+    - name: openbao-ca
+      configMap:
+        name: openbao-ca
+  extraVolumeMounts:
+    - name: openbao-ca
+      mountPath: /etc/openbao-ca
+      readOnly: true
+  affinity:
+    podAntiAffinity:
+      enabled: true
+      topologyKey: kubernetes.io/hostname
+  pdb:
+    create: true
+    maxUnavailable: 1
+  # The class is created by this chart (templates/storageclass.yaml) under this name.
+  storageclass:
+    name: rustfs-retain
+    dataStorageSize: 20Gi
+    logStorageSize: 256Mi
+  resources: {}
+
+# The StorageClass the store PVCs use. reclaimPolicy is Retain and volumeBindingMode WaitForFirstConsumer,
+# both fixed in the template and not values; the object carries helm.sh/resource-policy: keep.
+storageClass:
+  provisioner: pd.csi.storage.gke.io
+  parameters:
+    type: pd-balanced
+  allowVolumeExpansion: true
+
+# Buckets, created with Object Lock on. Names are values; nothing in the templates knows them.
+buckets: []
+# - name: recordings
+#   objectLock: {mode: COMPLIANCE, days: 365}    # or years
+#   encryption: {keyId: ""}                      # "": the KMS default key
+
+# S3 identities: one IAM user, one policy and one Secret each. `name` is also the access key id.
+identities: []
+# - name: recorder
+#   secret: {name: recorder-s3, namespace: krateo-system}
+#   statements:
+#     - actions: [s3:PutObject, s3:GetObject]
+#       objects: [{bucket: recordings, prefix: sessions/}]
+#     - actions: [s3:ListBucket]
+#       buckets: [{bucket: recordings, listPrefix: sessions/}]
+
+bootstrap:
+  rootSecret:
+    generate: true
+  # kubectl with a shell, for the two Jobs that write Secrets. The bucket and IAM work runs in the rustfs
+  # image itself (it bundles the rc CLI), so no second runtime image is needed.
+  toolsImage:
+    registry: mirror.gcr.io
+    repository: alpine/k8s
+    tag: "1.37.4"
+    digest: "sha256:cab28545efcaa712d0493994d01040683f625ee4db65aa43c37d8e666a65a887"
+    pullPolicy: IfNotPresent
+  waitTimeoutSeconds: 600
+  ttlSecondsAfterFinished: 86400
+  periodic:
+    enabled: false
+    schedule: "*/10 * * * *"
+  resources: {}
+
+networkPolicy:
+  enabled: true
+  # S3 clients. Each entry is one peer: namespaceSelector and/or podSelector, each with matchLabels.
+  ingress:
+    from: []
+  egress:
+    # Cluster DNS and the OpenBao pods, as explicit address blocks. On a post-DNAT dataplane (Calico) these
+    # are the POD addresses (the pod CIDR), not a Service ClusterIP.
+    dns: []
+    openbao: []

@@ -1,0 +1,58 @@
+suite: defaults and the rendered store
+templates:
+  - charts/rustfs/templates/statefulset.yaml
+  - charts/rustfs/templates/configmap.yaml
+  - charts/rustfs/templates/secret.yaml
+  - charts/rustfs/templates/ingress.yaml
+  - templates/storageclass.yaml
+values:
+  - ../ci/values-full.yaml
+release:
+  name: rs
+  namespace: store
+tests:
+  - it: runs 4 replicas, one drive each, the pinned image, with required anti-affinity on the hostname
+    template: charts/rustfs/templates/statefulset.yaml
+    asserts:
+      - equal: {path: spec.replicas, value: 4}
+      - equal: {path: 'spec.template.spec.containers[0].image', value: "rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620"}
+      - equal: {path: 'spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey', value: kubernetes.io/hostname}
+      - notExists: {path: spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution}
+  - it: pins the init image by digest too
+    template: charts/rustfs/templates/statefulset.yaml
+    asserts:
+      - matchRegex: {path: 'spec.template.spec.initContainers[0].image', pattern: '^busybox:stable@sha256:[a-f0-9]{64}$'}
+  - it: uses the chart's own StorageClass for the data volume
+    template: charts/rustfs/templates/statefulset.yaml
+    asserts:
+      - equal: {path: 'spec.volumeClaimTemplates[0].spec.storageClassName', value: rustfs-retain}
+  - it: authenticates with the Kubernetes role and carries no token
+    template: charts/rustfs/templates/statefulset.yaml
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RUSTFS_KMS_VAULT_KUBERNETES_ROLE, value: consumer-store}}
+      - notContains: {path: 'spec.template.spec.containers[0].env', content: {name: RUSTFS_KMS_VAULT_TOKEN}, any: true}
+      - contains: {path: 'spec.template.spec.containers[0].envFrom', content: {secretRef: {name: rustfs-root}}}
+      - lengthEqual: {path: 'spec.template.spec.containers[0].envFrom', count: 2}
+  - it: wires the SSE-KMS backend to OpenBao over https
+    template: charts/rustfs/templates/configmap.yaml
+    asserts:
+      - equal: {path: 'data.RUSTFS_KMS_BACKEND', value: vault-transit}
+      - equal: {path: 'data.RUSTFS_KMS_VAULT_ADDRESS', value: "https://openbao-active.openbao.svc:8200"}
+      - equal: {path: 'data.RUSTFS_KMS_DEFAULT_KEY_ID', value: store-key}
+      - equal: {path: 'data.RUSTFS_CONSOLE_ENABLE', value: "false"}
+  - it: renders no Secret from upstream and no Ingress
+    template: charts/rustfs/templates/secret.yaml
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: renders no Ingress
+    template: charts/rustfs/templates/ingress.yaml
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: creates a Retain, WaitForFirstConsumer StorageClass that survives uninstall
+    template: templates/storageclass.yaml
+    asserts:
+      - equal: {path: metadata.name, value: rustfs-retain}
+      - equal: {path: reclaimPolicy, value: Retain}
+      - equal: {path: volumeBindingMode, value: WaitForFirstConsumer}
+      - equal: {path: 'metadata.annotations["helm.sh/resource-policy"]', value: keep}
+      - equal: {path: provisioner, value: pd.csi.storage.gke.io}

@@ -1,0 +1,61 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- include "rfbp.guards" . -}}
+{{- $fn := include "rfbp.fullname" . -}}
+# S3 (9000) is the only port: the console is disabled and the admin API shares the S3 port, so it cannot be
+# closed by a port rule. It is closed by who may connect (below), by IAM (no identity holds an admin action)
+# and by the root credential never leaving the cluster.
+# Every peer is explicit: a selector with no labels and an address block of 0.0.0.0/0 are refused by the schema.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rfbp.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rfbp.serverSelector" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        # the other store pods (erasure-set traffic)
+        - podSelector:
+            matchLabels:
+              {{- include "rfbp.serverSelector" . | nindent 14 }}
+        # this chart's bootstrap pods
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: bootstrap
+        {{- range .Values.networkPolicy.ingress.from }}
+        -
+          {{- toYaml (pick . "namespaceSelector" "podSelector") | nindent 10 }}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 9000}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "rfbp.serverSelector" . | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 9000}
+    - to:
+        {{- range .Values.networkPolicy.egress.dns }}
+        - ipBlock:
+            cidr: {{ .cidr | quote }}
+        {{- end }}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    {{- range .Values.networkPolicy.egress.openbao }}
+    - to:
+        - ipBlock:
+            cidr: {{ .cidr | quote }}
+      ports:
+        {{- range .ports }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+    {{- end }}
+{{- end }}

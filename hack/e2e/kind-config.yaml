@@ -1,0 +1,10 @@
+# 4 workers: the upstream pod anti-affinity is required, so 4 replicas need 4 nodes. OpenBao (3 pods, also
+# required anti-affinity) shares the same workers.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
+  - role: worker
+  - role: worker

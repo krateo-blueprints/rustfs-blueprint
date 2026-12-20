@@ -1,0 +1,101 @@
+suite: bootstrap Jobs, RBAC and policies
+templates:
+  - templates/bootstrap-config.yaml
+  - templates/bootstrap-job.yaml
+  - templates/bootstrap-rbac.yaml
+  - templates/root-secret-job.yaml
+values:
+  - ../ci/values-full.yaml
+release:
+  name: rs
+  namespace: store
+tests:
+  - it: renders the bucket and identity tables from values, with the KMS default key where none is given
+    template: templates/bootstrap-config.yaml
+    asserts:
+      - equal: {path: 'data["buckets.tsv"]', value: "locked-a compliance 30 days store-key\nlocked-b compliance 1 years other-key\n"}
+      - equal: {path: 'data["identities.tsv"]', value: "writer writer-s3 app-a\nverifier verifier-s3 app-b\n"}
+  - it: renders one policy per identity, no wildcard, list actions limited by prefix condition
+    template: templates/bootstrap-config.yaml
+    asserts:
+      - equal:
+          path: 'data["policy-writer.json"]'
+          value: '{"Statement":[{"Action":["s3:PutObject","s3:PutObjectRetention","s3:GetObjectRetention","s3:GetObject"],"Effect":"Allow","Resource":["arn:aws:s3:::locked-a/sessions/*"]}],"Version":"2012-10-17"}'
+      - matchRegex: {path: 'data["policy-verifier.json"]', pattern: '"Condition":\{"StringLike":\{"s3:prefix":\["export/\*"\]\}\}'}
+      - notMatchRegex: {path: 'data["policy-writer.json"]', pattern: 's3:\*'}
+      - notMatchRegex: {path: 'data["policy-verifier.json"]', pattern: 'admin'}
+  - it: refuses a statement whose actions have no resources
+    template: templates/bootstrap-job.yaml
+    set:
+      identities:
+        - {name: bad, secret: {name: a, namespace: ns1}, statements: [{actions: [s3:GetObject]}]}
+    asserts:
+      - failedTemplate: {errorPattern: "need `objects`"}
+  - it: refuses a list action with no bucket resource
+    template: templates/bootstrap-job.yaml
+    set:
+      identities:
+        - {name: bad, secret: {name: a, namespace: ns1}, statements: [{actions: [s3:ListBucket], objects: [{bucket: b}]}]}
+    asserts:
+      - failedTemplate: {errorPattern: "need `buckets`"}
+  - it: the bootstrap Job name carries a hash that changes with the configuration
+    template: templates/bootstrap-job.yaml
+    documentIndex: 0
+    asserts:
+      - matchRegex: {path: metadata.name, pattern: '^rustfs-bootstrap-[a-f0-9]{8}$'}
+  - it: the bootstrap Job name changes when a bucket is added
+    template: templates/bootstrap-job.yaml
+    documentIndex: 0
+    set:
+      buckets:
+        - {name: locked-a, objectLock: {mode: COMPLIANCE, days: 30}}
+    asserts:
+      - notEqual: {path: metadata.name, value: rustfs-bootstrap-00000000}
+      - matchRegex: {path: metadata.name, pattern: '^rustfs-bootstrap-'}
+  - it: the pod has no automounted token, the kubectl step has the API token and no root key, the rc step has the root key and no API token
+    template: templates/bootstrap-job.yaml
+    documentIndex: 0
+    asserts:
+      - equal: {path: spec.template.spec.automountServiceAccountToken, value: false}
+      - equal: {path: 'spec.template.spec.initContainers[0].name', value: identity-secrets}
+      - contains:
+          path: 'spec.template.spec.initContainers[0].volumeMounts'
+          content: {name: kube-api-access, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      - notContains:
+          path: 'spec.template.spec.containers[0].volumeMounts'
+          content: {name: kube-api-access, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      - equal: {path: 'spec.template.spec.containers[0].env[4].valueFrom.secretKeyRef', value: {name: rustfs-root, key: RUSTFS_SECRET_KEY}}
+      - notExists: {path: 'spec.template.spec.initContainers[0].env[?(@.name=="ROOT_SK")]'}
+  - it: runs the server image by digest, the same bytes as the store
+    template: templates/bootstrap-job.yaml
+    documentIndex: 0
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].image', value: "rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620"}
+      - matchRegex: {path: 'spec.template.spec.initContainers[0].image', pattern: '@sha256:[a-f0-9]{64}$'}
+  - it: renders the periodic CronJob only when asked
+    template: templates/bootstrap-job.yaml
+    set: {bootstrap.periodic.enabled: false}
+    asserts:
+      - hasDocuments: {count: 1}
+  - it: renders one Role per distinct Secret namespace, creating Secrets and reading only the named ones
+    template: templates/bootstrap-rbac.yaml
+    documentIndex: 3
+    asserts:
+      - equal: {path: 'rules[1].resourceNames', value: [writer-s3]}
+      - equal: {path: 'rules[1].verbs', value: [get, patch]}
+      - equal: {path: 'rules[0].verbs', value: [create]}
+  - it: the root Secret Job is named by a hash and creates the Secret named by the upstream chart
+    template: templates/root-secret-job.yaml
+    documentSelector: {path: kind, value: Job}
+    asserts:
+      - matchRegex: {path: metadata.name, pattern: '^rustfs-root-secret-[a-f0-9]{8}$'}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: NAME, value: rustfs-root}}
+  - it: renders no root Secret Job when generation is off
+    template: templates/root-secret-job.yaml
+    set: {bootstrap.rootSecret.generate: false}
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: the root Secret is never rendered by Helm
+    template: templates/root-secret-job.yaml
+    asserts:
+      - notEqual: {path: kind, value: Secret}

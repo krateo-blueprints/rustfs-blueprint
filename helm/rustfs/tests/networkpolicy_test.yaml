@@ -1,0 +1,36 @@
+suite: NetworkPolicy
+templates:
+  - templates/networkpolicy.yaml
+values:
+  - ../ci/values-full.yaml
+release:
+  name: rs
+  namespace: store
+tests:
+  - it: admits only S3 port 9000, from the peers, the bootstrap pods and the listed clients
+    asserts:
+      - equal: {path: spec.policyTypes, value: [Ingress, Egress]}
+      - lengthEqual: {path: spec.ingress, count: 1}
+      - equal: {path: 'spec.ingress[0].ports', value: [{protocol: TCP, port: 9000}]}
+      - lengthEqual: {path: 'spec.ingress[0].from', count: 4}
+      - equal:
+          path: 'spec.ingress[0].from[2]'
+          value:
+            namespaceSelector: {matchLabels: {store-client: "true"}}
+            podSelector: {matchLabels: {role: client}}
+  - it: allows egress only to the peers, explicit DNS blocks and explicit OpenBao blocks
+    asserts:
+      - lengthEqual: {path: spec.egress, count: 3}
+      - equal: {path: 'spec.egress[1].to', value: [{ipBlock: {cidr: 10.244.0.0/16}}]}
+      - equal: {path: 'spec.egress[1].ports', value: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]}
+      - equal: {path: 'spec.egress[2].to', value: [{ipBlock: {cidr: 10.244.0.0/16}}]}
+      - equal: {path: 'spec.egress[2].ports', value: [{protocol: TCP, port: 8200}]}
+  - it: never renders an empty selector or a match-all block
+    asserts:
+      - equal: {path: 'spec.egress[0].to[0].podSelector.matchLabels', value: {app.kubernetes.io/instance: rs, app.kubernetes.io/name: rustfs}}
+      - notExists: {path: 'spec.egress[1].to[0].namespaceSelector'}
+      - notExists: {path: 'spec.egress[2].to[0].namespaceSelector'}
+  - it: renders nothing when disabled
+    set: {networkPolicy.enabled: false}
+    asserts:
+      - hasDocuments: {count: 0}

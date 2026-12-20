@@ -1,0 +1,16 @@
+transit:
+  disableUpsert: true
+  keys:
+    - {name: store-key, type: aes256-gcm96, exportable: false}
+    - {name: rustfs-internal-kms-probe, type: aes256-gcm96, exportable: false}
+consumers:
+  - name: rustfs
+    serviceAccount: rustfs
+    namespace: store
+    policy:
+      operations: [encrypt, decrypt, rewrap]
+      keys: [store-key, rustfs-internal-kms-probe]
+      listKeys: true
+    kv:
+      mount: secret
+      paths: [rustfs/kms/transit-metadata/*]
