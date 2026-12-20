@@ -64,8 +64,7 @@ BAO_COMMIT=$(git -C "$OPENBAO_DIR" rev-parse HEAD 2>/dev/null || echo unknown)
 BAO_BRANCH=$(git -C "$OPENBAO_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
 log "openbao chart: branch $BAO_BRANCH commit $BAO_COMMIT"
 record run "openbao chart under test" INFO "branch $BAO_BRANCH commit $BAO_COMMIT"
-BAO_CHART=$WORK/openbao; cp -R "$OPENBAO_DIR/helm/openbao" "$BAO_CHART"
-find "$BAO_CHART" -name '*.bak' -delete; sed -i.bak 's/CHART_VERSION/0.0.0-e2e/g' "$BAO_CHART/Chart.yaml" "$BAO_CHART/values.yaml" 2>/dev/null; find "$BAO_CHART" -name '*.bak' -delete
+BAO_CHART=$("$OPENBAO_DIR/hack/stamp.sh") || { echo "openbao stamp.sh failed"; exit 2; }
 
 # ---------------------------------------------------------------- the PACKAGED wrapper
 sec "package the wrapper exactly as release-oci would (vendored subchart inside)"
@@ -152,6 +151,12 @@ for i in 1 2; do retry 180 unseal_pod openbao-$i "${SHARES[@]}" || fatal OB "uns
 for i in 0 1 2; do retry 120 unsealed openbao-$i || fatal OB "unsealed openbao-$i" "not unsealed"; done
 bao_a() { bao_in openbao-0 env "BAO_TOKEN=$ROOT" bao "$@"; }
 retry 120 bao_a auth list || fatal OB "root token" "rejected"
+bao_a auth enable kubernetes >/dev/null; bao_a write auth/kubernetes/config kubernetes_host=https://kubernetes.default.svc >/dev/null
+bao_a secrets enable -path=transit transit >/dev/null
+for p in reconciler status snapshot; do
+  K get cm openbao-ops -n $NS_BAO -o jsonpath="{.data.policy-$p\.hcl}" | bao_a policy write "$p" - >/dev/null
+  bao_a write "auth/kubernetes/role/$p" "bound_service_account_names=openbao-$p" "bound_service_account_namespaces=$NS_BAO" "token_policies=$p" token_ttl=15m token_max_ttl=30m >/dev/null
+done
 reconcile_bao() { K delete job e2e-reconcile -n $NS_BAO --ignore-not-found >/dev/null; K create job e2e-reconcile --from=cronjob/openbao-reconcile -n $NS_BAO >/dev/null && K wait --for=condition=complete job/e2e-reconcile -n $NS_BAO --timeout=300s >/dev/null; }
 reconcile_bao || fatal OB "reconcile" "the reconcile job did not complete"
 retry 120 bash -c "K() { kubectl \"\$@\"; }; kubectl get cm openbao-ca -n $NS -o name" || fatal OB "CA ConfigMap" "openbao-ca did not reach namespace $NS"
@@ -229,7 +234,6 @@ wait_ready() { K -n $NS rollout status sts/rustfs --timeout=${1:-600s} >/dev/nul
 wait_ready 600s && record K "4 pods Ready" PASS "$(K -n $NS get sts rustfs -o jsonpath='{.status.readyReplicas}')" || record K "4 pods Ready" FAIL "$(K -n $NS get pods -o wide | tail -6)"
 nodes=$(K -n $NS get pods -l app.kubernetes.io/name=rustfs -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u | wc -l | tr -d ' ')
 expect K "the 4 pods run on 4 distinct nodes (required anti-affinity)" $([ "$nodes" = 4 ] && echo 1 || echo 0) "distinct nodes: $nodes"
-K -n $NS wait --for=condition=complete job -l app.kubernetes.io/component!=none --timeout=300s >/dev/null 2>&1
 rj=$(K -n $NS get jobs -o name | grep root-secret | head -1); bj=$(K -n $NS get jobs -o name | grep -- '-bootstrap-[0-9a-f]\{8\}$' | head -1)
 K -n $NS wait --for=condition=complete "$rj" --timeout=300s >/dev/null 2>&1 && record K "the root-secret Job completed" PASS "$rj" || record K "the root-secret Job completed" FAIL "$(K -n $NS get "$rj" -o jsonpath='{.status}')"
 K -n $NS wait --for=condition=complete "$bj" --timeout=400s >/dev/null 2>&1 && record K "the bootstrap Job completed" PASS "$bj" || { record K "the bootstrap Job completed" FAIL "$(K -n $NS logs "$bj" --all-containers --tail=30 2>&1 | tail -15)"; }

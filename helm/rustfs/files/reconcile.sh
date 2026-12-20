@@ -91,7 +91,7 @@ while read -r name mode amount unit key; do
       else
         log "bucket $name: DRIFT: default encryption is $(echo "$enc" | sed -n 's/.*"mode":"\([^"]*\)".*/\1/p') key '$ekey', declared SSE-KMS key '$key'; this job never overwrites it; nothing changed"; fail=1; continue
       fi;;
-    *'"status":"Not configured"'*)
+    *'"status":"Notconfigured"'*)
       "$RC" bucket encryption set "s/$name" --mode sse-kms --key-id "$key" >/dev/null 2>&1 || { log "bucket $name: setting default encryption failed"; "$RC" bucket encryption set "s/$name" --mode sse-kms --key-id "$key" 2>&1 | head -3; fail=1; continue; }
       enc=$("$RC" bucket encryption info "s/$name" --json 2>/dev/null | tr -d ' \n')
       case "$enc" in *"\"kms_key_id\":\"$key\""*) log "bucket $name: default encryption set to SSE-KMS key $key";; *) log "bucket $name: default encryption did not read back as key $key"; fail=1; continue;; esac;;
