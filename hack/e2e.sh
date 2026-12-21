@@ -68,7 +68,7 @@ fi
 sec "preflight"
 command -v docker kind kubectl helm jq gpg python3 >/dev/null 2>&1 || fatal run preflight "a required tool is missing (docker kind kubectl helm jq gpg python3)"
 docker info >/dev/null 2>&1 || fatal run preflight "docker is not running"
-free_gb=$(df -g / | awk 'NR==2{print $4}'); [ "${free_gb:-0}" -ge 10 ] || fatal run preflight "less than 10 GiB free (${free_gb} GiB)"
+free_gb=$(df -Pk / | awk 'NR==2{print int($4/1048576)}'); [ "${free_gb:-0}" -ge 10 ] || fatal run preflight "less than 10 GiB free (${free_gb} GiB)"
 [ -d "$OPENBAO_DIR/helm/openbao" ] || fatal run preflight "OPENBAO_DIR has no helm/openbao"
 BAO_COMMIT=$(git -C "$OPENBAO_DIR" rev-parse HEAD 2>/dev/null || echo unknown)
 BAO_BRANCH=$(git -C "$OPENBAO_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
