@@ -26,6 +26,13 @@ K -n $NS exec -c rustfs rustfs-0 -- sh -c "echo $KOMARK-planted > /data/.planted
 c0=$(K -n $NS exec -c rustfs rustfs-0 -- sh -c "grep -rl '$KOMARK' /data 2>/dev/null | wc -l" | tr -d ' \r\n')
 K -n $NS exec -c rustfs rustfs-0 -- rm -f /data/.planted-ko >/dev/null 2>&1
 [ "${c0:-0}" -ge 1 ] 2>/dev/null && record KO "control: the plaintext scan finds a planted marker" PASS "files: $c0" || record KO "control: the plaintext scan finds a planted marker" INSTR "files: ${c0:-none}"
+# key rotation, then a second object (written under the new key version), and a "cold" object that is written and never read
+bao_a write -f transit/keys/store-key/rotate >/dev/null 2>&1 && record KO "control: the transit key was rotated" PASS "$(bao_a read -format=json transit/keys/store-key 2>/dev/null | jq -r '.data.latest_version // "?"' 2>/dev/null)" || record KO "control: the transit key was rotated" INSTR "rotate failed"
+as recorder s3api put-object --bucket pam-recordings --key ko/enc2 --body /tmp/ko --server-side-encryption aws:kms --ssekms-key-id store-key
+[ $RC = 0 ] && record KO "control: a write after the key rotation succeeds" PASS ok || record KO "control: a write after the key rotation succeeds" INSTR "$OUT"
+get_sha ko/enc2; [ $RC = 0 ] && [ "$GOT" = "$KOSHA" ] && record KO "control: the object written after the rotation reads back identical (a warm read)" PASS ok || record KO "control: the rotated-key object reads back" INSTR "$OUT"
+as recorder s3api put-object --bucket pam-recordings --key ko/encc --body /tmp/ko --server-side-encryption aws:kms --ssekms-key-id store-key
+[ $RC = 0 ] && record KO "control: the cold object (written, never read) is stored" PASS ok || record KO "control: the cold object is stored" INSTR "$OUT"
 S0=$(store_state)
 
 # ---- seal all three
@@ -62,6 +69,22 @@ record KO "what a HEAD does while sealed" INFO "rc=$RC $(printf '%s' "$OUT" | tr
 record KO "store pods while sealed" INFO "ready $(K -n $NS get sts rustfs -o jsonpath='{.status.readyReplicas}') of 4; $(store_state)"
 record KO "store log lines about the key service (last 4 of server 0, cut)" INFO "$(K -n $NS logs rustfs-0 -c rustfs --tail=300 2>&1 | grep -iE 'vault|kms|sealed|openbao|key' | tail -4 | cut -c1-220 | tr '\n' '|')"
 
+# ---- the same probes again after 330 s sealed (a cache or a token that outlives the first seconds would show here)
+log "KO: sleeping 330 s sealed"
+sleep 330
+as recorder s3api put-object --bucket pam-recordings --key ko/w3 --body /tmp/ko --server-side-encryption aws:kms --ssekms-key-id store-key
+[ $RC != 0 ] && record KO "sealed for 330 s: an explicit SSE-KMS write is refused" PASS "$(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-200)" || record KO "sealed for 330 s: an explicit SSE-KMS write is refused" FAIL "it succeeded: $OUT"
+as recorder s3api put-object --bucket pam-recordings --key ko/w4 --body /tmp/ko2
+[ $RC != 0 ] && record KO "sealed for 330 s: a header-less write into the default-encrypted bucket is refused" PASS "$(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-200)" || record KO "sealed for 330 s: a header-less write is refused" FAIL "it succeeded: $OUT"
+for k in ko/w3 ko/w4; do v=$(obj_versions pam-recordings "$k"); vrc=$?; { [ $vrc = 0 ] && [ -z "$v" ]; } && record KO "sealed for 330 s: nothing stored for $k" PASS ok || record KO "sealed for 330 s: nothing stored for $k" FAIL "rc=$vrc $v"; done
+for k in ko/encc ko/pre ko/enc2; do
+  get_sha $k
+  if [ $RC = 0 ] && [ "$GOT" = "$KOSHA" ]; then record KO "sealed for 330 s: read of $k" INFO "served, identical bytes"
+  elif [ $RC != 0 ]; then record KO "sealed for 330 s: read of $k" INFO "error: $(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-160)"
+  else record KO "sealed for 330 s: a read of $k returned DIFFERENT bytes" FAIL "got ${GOT:0:16}"; fi
+done
+sc=$(scan_marker); [ "$sc" = 0 ] && record KO "sealed for 330 s: no plaintext marker on any volume" PASS "files: $sc" || record KO "sealed for 330 s: no plaintext marker on any volume" FAIL "files: $sc"
+
 # ---- unseal without restarting the store
 log "KO: unsealing"
 for i in 0 1 2; do retry 180 unseal_pod openbao-$i "${SHARES[@]}" || fatal KO "unseal openbao-$i" "did not unseal"; done
@@ -79,6 +102,8 @@ get_sha_poll ko/post && record KO "after the unseal the new object reads back id
 [ "$FIRST_RC" != 0 ] && record KO "reads right after the unseal and the first successful write" INFO "the first read failed ($FIRST_ERR) and succeeded ${READ_SECS}s later" || record KO "reads right after the unseal and the first successful write" INFO "the first read succeeded"
 get_sha_poll ko/pre && record KO "after the unseal the object written before the seal reads back identical" PASS "first read rc=$FIRST_RC, readable after ${READ_SECS}s" || record KO "after the unseal the object written before the seal reads back identical" FAIL "first read rc=$FIRST_RC '$FIRST_ERR'; still failing after 300 s"
 for k in ko/w1 ko/w2; do v=$(obj_versions pam-recordings "$k"); [ -z "$v" ] && record KO "the refused key $k still does not exist after the unseal" PASS ok || record KO "the refused key $k still does not exist after the unseal" FAIL "$v"; done
+for k in ko/w1 ko/w3; do as recorder s3api put-object --bucket pam-recordings --key $k --body /tmp/ko --server-side-encryption aws:kms --ssekms-key-id store-key; [ $RC = 0 ] && record KO "after the unseal the refused key $k can be written" PASS ok || record KO "after the unseal the refused key $k can be written" FAIL "$OUT"; done
+for k in ko/encc ko/enc2; do get_sha_poll $k && record KO "after the unseal $k (cold object / written after the key rotation) reads back identical" PASS "readable after ${READ_SECS}s" || record KO "after the unseal $k reads back identical" FAIL "first rc=$FIRST_RC '$FIRST_ERR'"; done
 as recorder s3api put-object --bucket pam-recordings --key ko/w2 --body /tmp/ko2
 [ $RC = 0 ] && record KO "after the unseal a header-less write into the default-encrypted bucket succeeds" PASS ok || record KO "after the unseal a header-less write into the default-encrypted bucket succeeds" FAIL "$OUT"
 as recorder s3api head-object --bucket pam-recordings --key ko/w2; echo "$OUT" | grep -q '"aws:kms"' && record KO "and it is stored encrypted (aws:kms)" PASS ok || record KO "and it is stored encrypted (aws:kms)" FAIL "$OUT"

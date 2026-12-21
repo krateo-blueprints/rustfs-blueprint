@@ -95,3 +95,4 @@ OUT=$(K -n $NS_A exec c-recorder -- sh -c "head -c 31457280 /dev/urandom > /tmp/
 as recorder s3api abort-multipart-upload --bucket pam-recordings --key cap/ctl-mpu --upload-id "$CTL_UPLOAD"
 [ $RC = 0 ] && record CAP "the control upload is aborted" PASS ok || record CAP "the control upload is aborted" INFO "$OUT"
 [ "$(mpu_count)" = "$MPU0" ] && record CAP "after the abort the staging area is back to its start ($MPU0 directories)" PASS ok || record CAP "after the abort the staging area is back to its start" INFO "$MPU0 -> $(mpu_count)"
+record CAP "files under .rustfs.sys/tmp (total) after recovery and abort" INFO "$(tmp_count)"

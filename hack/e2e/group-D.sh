@@ -62,20 +62,22 @@ put_rand writer audit-export d/a1 65536;         [ $RC = 0 ] && up audit-export 
 # a multipart upload (20 MiB, above the CLI's 8 MiB threshold), same identity
 OUT=$(K -n $NS_A exec c-recorder -- sh -c "head -c 20971520 /dev/urandom > /tmp/mp && sha256sum /tmp/mp | cut -d' ' -f1 && aws s3 cp /tmp/mp s3://pam-recordings/d/mp --only-show-errors; rc=\$?; rm -f /tmp/mp; exit \$rc" 2>&1); RC=$?
 [ $RC = 0 ] && { SHA=$(printf '%s\n' "$OUT" | head -1); up pam-recordings d/mp; } || record D "baseline multipart upload d/mp" INSTR "$OUT"
+# 24 more random objects, 120 KB to 3 MB (30 in all, the same set shape as the SeaweedFS comparison)
+for i in $(seq 1 24); do put_rand recorder pam-recordings d/r$i $((120000 + i * 120000)); [ $RC = 0 ] && up pam-recordings d/r$i || record D "baseline upload d/r$i" INSTR "$OUT"; done
 as holder s3api put-object-legal-hold --bucket pam-recordings --key d/hold --legal-hold Status=ON
 [ $RC = 0 ] && record D "a legal hold is set on d/hold" PASS ok || record D "a legal hold is set on d/hold" INSTR "$OUT"
 snap_to "$WORK/d-snap0.tsv"
 n0=$(wc -l < "$WORK/d-snap0.tsv" | tr -d ' ')
-{ [ "$n0" = 6 ] && ! grep -q GETFAIL "$WORK/d-snap0.tsv"; } && record D "baseline snapshot: 6 objects, all readable" PASS "$n0" || record D "baseline snapshot: 6 objects, all readable" INSTR "$(head -8 "$WORK/d-snap0.tsv" | tr '\n' ' ' | cut -c1-300)"
+{ [ "$n0" = 30 ] && ! grep -q GETFAIL "$WORK/d-snap0.tsv"; } && record D "baseline snapshot: 30 objects, all readable" PASS "$n0" || record D "baseline snapshot: 30 objects, all readable" INSTR "$(head -8 "$WORK/d-snap0.tsv" | tr '\n' ' ' | cut -c1-300)"
 # control: the snapshot digest is the digest of the bytes that were sent (so a stale or empty read cannot pass), and the
 # comparison used below is not blind (a changed digest makes it fail)
-bad=0; while read -r b k sha; do grep -q "^$b $k $sha " "$WORK/d-snap0.tsv" || bad=$((bad+1)); done < "$UPF"; [ "$(wc -l < "$UPF" | tr -d ' ')" = 6 ] || bad=$((bad+100))
-[ $bad = 0 ] && record D "control: every snapshot digest equals the digest of the uploaded bytes" PASS "6 of 6" || record D "control: every snapshot digest equals the digest of the uploaded bytes" INSTR "$bad differ: $(head -3 "$WORK/d-snap0.tsv" | cut -c1-120 | tr '\n' ' ')"
+bad=0; while read -r b k sha; do grep -q "^$b $k $sha " "$WORK/d-snap0.tsv" || bad=$((bad+1)); done < "$UPF"; [ "$(wc -l < "$UPF" | tr -d ' ')" = 30 ] || bad=$((bad+100))
+[ $bad = 0 ] && record D "control: every snapshot digest equals the digest of the uploaded bytes" PASS "30 of 30" || record D "control: every snapshot digest equals the digest of the uploaded bytes" INSTR "$bad differ: $(head -3 "$WORK/d-snap0.tsv" | cut -c1-120 | tr '\n' ' ')"
 sed '1s/ [0-9a-f]\{8\}/ ffffffff/' "$WORK/d-snap0.tsv" > "$WORK/d-snap-mut.tsv"
 diff -q "$WORK/d-snap0.tsv" "$WORK/d-snap-mut.tsv" >/dev/null && record D "control: the snapshot comparison detects a changed digest" INSTR "mutation did not change the snapshot" || record D "control: the snapshot comparison detects a changed digest" PASS ok
 grep -q "^pam-recordings d/hold .* ON$" "$WORK/d-snap0.tsv" && record D "control: the snapshot shows the legal hold ON and COMPLIANCE retention" PASS "$(grep '^pam-recordings d/hold' "$WORK/d-snap0.tsv" | cut -d' ' -f4- | cut -c1-120)" || record D "control: the snapshot shows the legal hold" INSTR "$(grep 'd/hold' "$WORK/d-snap0.tsv" | cut -c1-200)"
 for p in 0 1 2 3; do c[$p]=$(shards $p); done
-{ [ "${c[0]:-0}" -ge 6 ] && [ "${c[1]}" = "${c[0]}" ] && [ "${c[2]}" = "${c[0]}" ] && [ "${c[3]}" = "${c[0]}" ]; } 2>/dev/null && record D "control: every one of the 4 servers holds a metadata file of every object (the layout the checks below rely on)" PASS "${c[*]}" || record D "control: every server holds every object's metadata" INSTR "per pod: ${c[*]} (find /data/<bucket> -name xl.meta)"
+{ [ "${c[0]:-0}" -ge 30 ] && [ "${c[1]}" = "${c[0]}" ] && [ "${c[2]}" = "${c[0]}" ] && [ "${c[3]}" = "${c[0]}" ]; } 2>/dev/null && record D "control: every one of the 4 servers holds a metadata file of every object (the layout the checks below rely on)" PASS "${c[*]}" || record D "control: every server holds every object's metadata" INSTR "per pod: ${c[*]} (find /data/<bucket> -name xl.meta)"
 record D "erasure layout and drives (rc admin info storage)" INFO "$(rc_root admin info storage s 2>&1 | tr -s ' \n' ' ' | cut -c1-600)"
 
 # ---- 2 one server goes away and its volume is deleted (the last ordinal, so the StatefulSet can be scaled down to it)
