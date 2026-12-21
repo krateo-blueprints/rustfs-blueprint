@@ -99,7 +99,7 @@ jobs:
           pat='(hvs|hvb|hvr)\.[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY'
           printf 'hvs.%s\n' abcdefghijklmnopqrstuvwxyz0123 > "$RUNNER_TEMP/planted"
           grep -qE "$pat" "$RUNNER_TEMP/planted" || { echo "the scanner missed a planted token: it proves nothing"; exit 1; }
-          if grep -nE "$pat" "$RUNNER_TEMP/e2e.log" | cut -c1-60; then echo "credential-like text in the log: not uploading it"; exit 1; fi
+          if grep -qE "$pat" "$RUNNER_TEMP/e2e.log"; then echo "credential-like text in the log, lines (first 12 characters only):"; grep -nE "$pat" "$RUNNER_TEMP/e2e.log" | cut -c1-12; exit 1; fi
           echo "log is clean"
 
       - name: Upload the scanned log
