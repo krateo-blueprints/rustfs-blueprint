@@ -60,6 +60,7 @@ jobs:
           - {name: D, only: D, tmpfs: "", groups: "run K OB D"}
           - {name: CAP, only: CAP, tmpfs: "160", groups: "run K OB CAP"}
           - {name: KO, only: KO, tmpfs: "", groups: "run K OB KO"}
+          - {name: TTL, only: TTL, tmpfs: "", groups: "run K OB TTL"}
     steps:
       - name: Checkout
         uses: actions/checkout@v7

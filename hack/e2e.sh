@@ -361,10 +361,10 @@ obj_versions() {
   printf '%s' "$out" | jq -r --arg k "$2" 'if .truncated == false then [.items[] | select(.key == $k) | .version_id] | .[] else error("truncated") end'
 }
 
-# E2E_ONLY=D|CAP|KO runs ONE of the separate groups on its own cluster and install (they are destructive: a server loses its
+# E2E_ONLY=D|CAP|KO|TTL runs ONE of the separate groups on its own cluster and install (they are destructive: a server loses its
 # data, the store is filled, the key service is sealed) instead of the core groups below; CI runs each as its own job.
 if [ -n "${E2E_ONLY:-}" ]; then
-  case "$E2E_ONLY" in D|CAP|KO) ;; *) fatal run select "E2E_ONLY must be D, CAP or KO";; esac
+  case "$E2E_ONLY" in D|CAP|KO|TTL) ;; *) fatal run select "E2E_ONLY must be D, CAP, KO or TTL";; esac
   [ -f "$here/hack/e2e/group-$E2E_ONLY.sh" ] || fatal run select "E2E_ONLY=$E2E_ONLY is not a group (hack/e2e/group-<name>.sh)"
   sec "only group $E2E_ONLY"
   # shellcheck source=/dev/null
