@@ -55,4 +55,4 @@ tests:
       - equal: {path: reclaimPolicy, value: Retain}
       - equal: {path: volumeBindingMode, value: WaitForFirstConsumer}
       - equal: {path: 'metadata.annotations["helm.sh/resource-policy"]', value: keep}
-      - equal: {path: provisioner, value: pd.csi.storage.gke.io}
+      - equal: {path: provisioner, value: rancher.io/local-path}

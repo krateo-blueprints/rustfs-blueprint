@@ -37,7 +37,19 @@ refuse "an egress block without ports" 'networkPolicy: {egress: {openbao: [{cidr
 refuse "a malformed cidr" 'networkPolicy: {egress: {dns: [{cidr: anywhere}]}}'
 refuse "a bucket name with capitals" 'buckets: [{name: BadName, objectLock: {mode: COMPLIANCE, days: 1}}]'
 refuse "an object lock mode outside the enum" 'buckets: [{name: good-name, objectLock: {mode: NONE, days: 1}}]'
+refuse "a provisioner with whitespace" 'storageClass: {provisioner: "a b"}'
 refuse "an identity without statements" 'identities: [{name: abc, secret: {name: a, namespace: ns1}}]'
+
+echo "== the StorageClass provisioner guard: the chart refuses an empty one naming the key, and a mutant without the guard renders (control)"
+printf 'storageClass: {provisioner: ""}\n' > "$out/noprov.yaml"
+msg=$(helm template rs "$c" -n store -f "$fix" -f "$out/noprov.yaml" -s templates/storageclass.yaml 2>&1 </dev/null) && { echo "FAIL: an empty provisioner rendered"; exit 1; }
+printf '%s' "$msg" | grep -q 'storageClass.provisioner must be set' || { echo "FAIL: the refusal does not name the key: $msg"; exit 1; }
+mut=$(mktemp -d); cp -R "$c" "$mut/rustfs"
+sed 's/{{ required "storageClass.provisioner must be set" \(.*\) }}/{{ \1 }}/' "$c/templates/storageclass.yaml" > "$mut/rustfs/templates/storageclass.yaml"
+cmp -s "$c/templates/storageclass.yaml" "$mut/rustfs/templates/storageclass.yaml" && { echo "FAIL: the mutation did not change the template"; exit 1; }
+helm template rs "$mut/rustfs" -n store -f "$fix" -f "$out/noprov.yaml" -s templates/storageclass.yaml </dev/null >/dev/null 2>&1 || { echo "FAIL: the mutant without the guard did not render, so the refusal above proves nothing"; exit 1; }
+rm -rf "$mut"
+echo "refused naming the key; the guard-less mutant renders (the guard is what refuses)"
 
 echo "== no key material and no Secret in the render (detector proven on planted controls first)"
 scan() {

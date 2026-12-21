@@ -91,3 +91,16 @@ tests:
         - {name: RUSTFS_S3_STACK, value: ""}
     asserts:
       - failedTemplate: {errorPattern: "RUSTFS_S3_STACK must not be set"}
+  - it: refuses a StorageClass without a provisioner, naming the key
+    set: {storageClass.provisioner: ""}
+    asserts:
+      - failedTemplate: {errorPattern: "storageClass.provisioner must be set"}
+  - it: refuses a provisioner that is only whitespace
+    set: {storageClass.provisioner: " "}
+    asserts:
+      - failedTemplate: {}
+  - it: renders the StorageClass with a provisioner that is set
+    set: {storageClass.provisioner: cinder.csi.openstack.org, storageClass.parameters: {type: ssd}}
+    asserts:
+      - equal: {path: provisioner, value: cinder.csi.openstack.org}
+      - equal: {path: parameters.type, value: ssd}

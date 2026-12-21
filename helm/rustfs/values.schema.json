@@ -62,7 +62,8 @@
       "properties": {
         "provisioner": {
           "type": "string",
-          "description": "CSI provisioner of the class."
+          "pattern": "^(\\S+)?$",
+          "description": "CSI provisioner of the class. Empty by default and then refused by the render (storageClass.provisioner must be set); when set it must not contain whitespace."
         },
         "parameters": {
           "type": "object",

@@ -83,10 +83,14 @@ rustfs:
 
 # The StorageClass the store PVCs use. reclaimPolicy is Retain and volumeBindingMode WaitForFirstConsumer,
 # both fixed in the template and not values; the object carries helm.sh/resource-policy: keep.
+# There is no default provisioner: it is cluster-specific, so the render fails (naming the key) until you set it.
+# Examples only, pick the one for your platform (see docs/configuration.md):
+#   provisioner: pd.csi.storage.gke.io        parameters: {type: pd-balanced}      # GKE Persistent Disk
+#   provisioner: cinder.csi.openstack.org     parameters: {type: <volume type>}    # OpenStack Cinder CSI
+#   provisioner: rancher.io/local-path        parameters: {}                       # kind, k3s (not for production)
 storageClass:
-  provisioner: pd.csi.storage.gke.io
-  parameters:
-    type: pd-balanced
+  provisioner: ""
+  parameters: {}
   allowVolumeExpansion: true
 
 # Buckets, created with Object Lock on. Names are values; nothing in the templates knows them.
@@ -111,7 +115,7 @@ bootstrap:
   # kubectl with a shell, for the two Jobs that write Secrets. The bucket and IAM work runs in the rustfs
   # image itself (it bundles the rc CLI), so no second runtime image is needed.
   toolsImage:
-    registry: mirror.gcr.io
+    registry: docker.io
     repository: alpine/k8s
     tag: "1.37.4"
     digest: "sha256:cab28545efcaa712d0493994d01040683f625ee4db65aa43c37d8e666a65a887"

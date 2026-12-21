@@ -46,3 +46,9 @@ networkPolicy:
     openbao:
       - cidr: 10.244.0.0/16
         ports: [8200]
+
+# no default provisioner: the fixture picks one so the suite renders
+storageClass:
+  provisioner: rancher.io/local-path
+  parameters: {}
+  allowVolumeExpansion: false

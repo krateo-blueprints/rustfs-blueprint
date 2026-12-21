@@ -43,6 +43,24 @@ There is no wildcard and no admin action. Object actions need `objects` (`bucket
 `s3:GetObjectVersionRetention` and `s3:GetObjectVersionLegalHold` are not offered: RustFS 1.1.0 rejects them as invalid
 actions, and by-version reads of retention and legal hold work with the unversioned action names.
 
+## Storage class
+
+The chart creates the StorageClass `rustfs-retain` (reclaimPolicy Retain, WaitForFirstConsumer) but cannot know which
+CSI driver your cluster has, so `storageClass.provisioner` has no default and the render fails, naming the key, until
+you set it. `storageClass.parameters` defaults to empty. Examples only; use the driver and parameters of your platform:
+
+```yaml
+# GKE Persistent Disk
+storageClass: {provisioner: pd.csi.storage.gke.io, parameters: {type: pd-balanced}}
+# OpenStack Cinder CSI
+storageClass: {provisioner: cinder.csi.openstack.org, parameters: {type: <volume type>}}
+# kind or k3s (local-path, not for production)
+storageClass: {provisioner: rancher.io/local-path, allowVolumeExpansion: false}
+```
+
+The tools image for the two Secret-writing Jobs is pulled from `docker.io` by default and pinned by digest; set
+`bootstrap.toolsImage.registry` to use a mirror.
+
 ## Telling "missing" from "forbidden"
 
 An identity that must tell a missing object (404) from a forbidden one (403) needs an UNCONDITIONAL `s3:ListBucket` on the
