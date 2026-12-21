@@ -442,12 +442,19 @@ else record G "root delete attempt on a ledger entry" INSTR "no version id was r
 # rc sets x-amz-bypass-governance-retention from --bypass (rc crates/s3/src/client.rs: bypass_governance_retention(true)
 # in the delete paths, lines ~2796, ~2906 and ~6777, and crates/cli/src/commands/rm.rs:1419 maps args.bypass to it, at rc
 # main 2d3bff5; the image ships rc 0.1.38, so this control is what proves the flag for the shipped binary).
+# Version ids of ONE exact key. "rc ls s/bucket/key --versions" treats the path as a prefix directory ("key/") and returns
+# an empty list for an object, so the bucket is listed (recursively) and the exact key is selected from the JSON.
+# Prints the ids one per line; prints nothing and returns nonzero when the listing is not complete, valid JSON.
+obj_versions() {
+  local out; out=$(rc_root ls "s/$1/" --versions --recursive --json) || true
+  printf '%s' "$out" | jq -r --arg k "$2" 'if .truncated == false then [.items[] | select(.key == $k) | .version_id] | .[] else error("truncated") end'
+}
 sec "LKC: positive control, the bypass flag deletes a GOVERNANCE version"
 CTRL_OK=0
 o=$(rc_root bucket create s/lk-control --with-lock --ignore-existing); c1=$?
 o2=$(rc_root bucket lock set s/lk-control --mode governance --days 1); c2=$?
 o3=$(rc_root cp /etc/hostname s/lk-control/probe); c3=$?
-cv=$(rc_root ls s/lk-control/probe --versions --json | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | sort -u)
+cv=$(obj_versions lk-control probe)
 if [ "$c1$c2$c3" != 000 ] || [ "$(printf '%s\n' "$cv" | grep -c .)" != 1 ]; then
   record LKC "the control object is set up" INSTR "create=$c1 lock=$c2 cp=$c3 versions=$(printf '%s' "$cv" | tr '\n' ' '): $(printf '%s %s %s' "$o" "$o2" "$o3" | tr '\n' ' ' | cut -c1-200)"
 else
@@ -455,8 +462,8 @@ else
   if printf '%s' "$o" | grep -qi governance && ! printf '%s' "$o" | grep -qi compliance; then
     record LKC "the control object is GOVERNANCE, read back" PASS ok
     o=$(rc_root rm s/lk-control/probe --version-id "$cv" --bypass); c=$?
-    after=$(rc_root ls s/lk-control/probe --versions --json)
-    if [ $c = 0 ] && ! printf '%s' "$after" | grep -q "$cv"; then CTRL_OK=1; record LKC "rm --bypass deletes the GOVERNANCE version and it is gone" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)"
+    after=$(obj_versions lk-control probe); ac=$?
+    if [ $c = 0 ] && [ $ac = 0 ] && ! printf '%s\n' "$after" | grep -qx "$cv"; then CTRL_OK=1; record LKC "rm --bypass deletes the GOVERNANCE version and it is gone" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)"
     else record LKC "rm --bypass deletes the GOVERNANCE version" INSTR "the bypass flag is not effective: exit=$c $(printf '%s' "$o" | tr '\n' ' ' | cut -c1-160)"; fi
   else record LKC "the control object is GOVERNANCE, read back" INSTR "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-200)"; fi
 fi
@@ -501,7 +508,7 @@ sec "LK: per-bucket lock (mode and date read back, governance bypass refused)"
 for b in $BUCKETS; do
   key="lk/probe-$b"
   o=$(rc_root cp /etc/hostname "s/$b/$key"); [ $? = 0 ] && record LK "$b: root writes a probe object" PASS ok || { record LK "$b: root writes a probe object" FAIL "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-160)"; continue; }
-  lv=$(rc_root ls "s/$b/$key" --versions --json | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | sort -u)
+  lv=$(obj_versions "$b" "$key")
   if [ "$(printf '%s\n' "$lv" | grep -c .)" != 1 ]; then record LK "$b: version id of the probe" INSTR "expected exactly one version of $key, got: $(printf '%s' "$lv" | tr '\n' ' ')"; continue; fi
   o=$(rc_root retention info "s/$b/$key" --version-id "$lv" --json)
   mode=$(printf '%s' "$o" | grep -io 'compliance\|governance' | head -1 | tr a-z A-Z)
