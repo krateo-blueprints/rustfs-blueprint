@@ -437,6 +437,32 @@ if [ -n "$LVID" ]; then
   as ledger-reader s3api get-object --bucket erasure-ledger --key ledger/e1 /tmp/x; [ $RC = 0 ] && record G "the ledger entry is still there after the delete attempt" PASS ok || record G "the ledger entry is still there" FAIL "$OUT"
 else record G "root delete attempt on a ledger entry" INSTR "no version id was recorded"; fi
 
+# ---------------------------------------------------------------- positive control for the bypass flag (e2e only, never in the chart)
+# A COMPLIANCE refusal of "rm --bypass" only means something if the same flag DOES delete a GOVERNANCE version.
+# rc sets x-amz-bypass-governance-retention from --bypass (rc crates/s3/src/client.rs: bypass_governance_retention(true)
+# in the delete paths, lines ~2796, ~2906 and ~6777, and crates/cli/src/commands/rm.rs:1419 maps args.bypass to it, at rc
+# main 2d3bff5; the image ships rc 0.1.38, so this control is what proves the flag for the shipped binary).
+sec "LKC: positive control, the bypass flag deletes a GOVERNANCE version"
+CTRL_OK=0
+o=$(rc_root bucket create s/lk-control --with-lock --ignore-existing); c1=$?
+o2=$(rc_root bucket lock set s/lk-control --mode governance --days 1); c2=$?
+o3=$(rc_root cp /etc/hostname s/lk-control/probe); c3=$?
+cv=$(rc_root ls s/lk-control/probe --versions --json | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | sort -u)
+if [ "$c1$c2$c3" != 000 ] || [ "$(printf '%s\n' "$cv" | grep -c .)" != 1 ]; then
+  record LKC "the control object is set up" INSTR "create=$c1 lock=$c2 cp=$c3 versions=$(printf '%s' "$cv" | tr '\n' ' '): $(printf '%s %s %s' "$o" "$o2" "$o3" | tr '\n' ' ' | cut -c1-200)"
+else
+  o=$(rc_root retention info s/lk-control/probe --version-id "$cv" --json)
+  if printf '%s' "$o" | grep -qi governance && ! printf '%s' "$o" | grep -qi compliance; then
+    record LKC "the control object is GOVERNANCE, read back" PASS ok
+    o=$(rc_root rm s/lk-control/probe --version-id "$cv" --bypass); c=$?
+    after=$(rc_root ls s/lk-control/probe --versions --json)
+    if [ $c = 0 ] && ! printf '%s' "$after" | grep -q "$cv"; then CTRL_OK=1; record LKC "rm --bypass deletes the GOVERNANCE version and it is gone" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)"
+    else record LKC "rm --bypass deletes the GOVERNANCE version" INSTR "the bypass flag is not effective: exit=$c $(printf '%s' "$o" | tr '\n' ' ' | cut -c1-160)"; fi
+  else record LKC "the control object is GOVERNANCE, read back" INSTR "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-200)"; fi
+fi
+# a COMPLIANCE refusal counts only with a nonzero exit AND the server's own text; CTRL_OK gates it
+refused_by_retention() { [ "$1" != 0 ] && printf '%s' "$2" | grep -q 'retention denied deletion'; }
+
 # ---------------------------------------------------------------- L: the identity matrix and the locks
 sec "L: identity matrix, Object Lock, checksums, the root key"
 VID=$(K -n $NS_B exec c-copier -- aws s3api list-object-versions --bucket pam-recordings --prefix s/explicit --query 'Versions[0].VersionId' --output text 2>/dev/null)
@@ -462,20 +488,21 @@ as copier s3api list-object-versions --bucket pam-recordings --prefix c/bad; ech
 rc_root() { K -n $NS exec -c rustfs rustfs-0 -- sh -c 'RC_HOST_s="http://$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY@127.0.0.1:9000" RC_CONFIG_DIR=/tmp/rc /usr/bin/rc "$@"' rc "$@" 2>&1; }
 HVID=$(K -n $NS_B exec c-copier -- aws s3api list-object-versions --bucket pam-recordings --prefix s/default --query 'Versions[0].VersionId' --output text 2>/dev/null)
 o=$(rc_root rm "s/pam-recordings/s/explicit" --version-id "$VID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record L "root cannot delete a COMPLIANCE version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a COMPLIANCE version" FAIL "$o"
-o=$(rc_root rm "s/pam-recordings/s/explicit" --version-id "$VID" --bypass); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record L "root cannot delete with the governance bypass flag" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete with the bypass" FAIL "$o"
+o=$(rc_root rm "s/pam-recordings/s/explicit" --version-id "$VID" --bypass); rcode=$?; if [ "$CTRL_OK" != 1 ]; then record L "root cannot delete with the governance bypass flag" INSTR "the bypass flag is not shown to be effective (LKC)"; elif refused_by_retention "$rcode" "$o"; then record L "root cannot delete with the governance bypass flag" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-120)"; else record L "root cannot delete with the governance bypass flag" FAIL "exit=$rcode $o"; fi
 o=$(rc_root rm "s/pam-recordings/s/default" --version-id "$HVID"); echo "$o" | grep -qiE 'lock|retention|hold|denied|forbid|protected|WORM|fail' && record L "root cannot delete a legal-hold version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a legal-hold version" FAIL "$o"
 as copier s3api get-object --bucket pam-recordings --key s/explicit /tmp/x; [ $RC = 0 ] && record L "the objects stay readable after the delete attempts" PASS ok || record L "the objects stay readable" FAIL "$OUT"
 o=$(rc_root rb "s/pam-recordings" --force 2>&1 | head -3); record L "root cannot delete a non-empty locked bucket" INFO "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)"; K -n $NS exec -c rustfs rustfs-0 -- true >/dev/null 2>&1
 o=$(rc_root bucket lock info s/pam-recordings --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record L "the bucket default retention is COMPLIANCE, read back" PASS "$(echo "$o" | grep -o '"duration":{[^}]*}')" || record L "the bucket default retention is COMPLIANCE" FAIL "$o"
 o=$(rc_root bucket encryption info s/pam-recordings); echo "$o" | grep -q store-key && record L "the bucket default encryption is SSE-KMS with the key, read back" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)" || record L "the bucket default encryption" FAIL "$o"
-# LK: every bucket, the same checks. The generic "Governance retention denied deletion" text proves nothing about
-# the mode, so read the mode and date back from the object and then try the bypass flag.
+# LK: every bucket, the same checks. "Governance retention denied deletion" is RustFS's generic refusal text and says
+# nothing about the mode, so the mode and date are read back from the object itself. The bypass attempt only counts
+# when the LKC control showed that the flag is effective (CTRL_OK=1), otherwise it is INSTRUMENT.
 sec "LK: per-bucket lock (mode and date read back, governance bypass refused)"
 for b in $BUCKETS; do
   key="lk/probe-$b"
-  o=$(rc_root cp /etc/hostname "s/$b/$key"); [ $? = 0 ] && record LK "$b: root writes a probe object" PASS ok || record LK "$b: root writes a probe object" FAIL "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-160)"
-  lv=$(rc_root ls "s/$b/$key" --versions --json | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1)
-  if [ -z "$lv" ]; then record LK "$b: version id of the probe" INSTR "no version id found"; continue; fi
+  o=$(rc_root cp /etc/hostname "s/$b/$key"); [ $? = 0 ] && record LK "$b: root writes a probe object" PASS ok || { record LK "$b: root writes a probe object" FAIL "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-160)"; continue; }
+  lv=$(rc_root ls "s/$b/$key" --versions --json | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | sort -u)
+  if [ "$(printf '%s\n' "$lv" | grep -c .)" != 1 ]; then record LK "$b: version id of the probe" INSTR "expected exactly one version of $key, got: $(printf '%s' "$lv" | tr '\n' ' ')"; continue; fi
   o=$(rc_root retention info "s/$b/$key" --version-id "$lv" --json)
   mode=$(printf '%s' "$o" | grep -io 'compliance\|governance' | head -1 | tr a-z A-Z)
   until=$(printf '%s' "$o" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}' | head -1)
@@ -483,7 +510,9 @@ for b in $BUCKETS; do
   d=$(python3 -I -c 'import sys,datetime as D;t=D.datetime.strptime(sys.argv[1],"%Y-%m-%dT%H:%M:%S");n=(t-D.datetime.utcnow()).total_seconds()/86400;print(round(n,1))' "$until" 2>/dev/null)
   [ -n "$d" ] && python3 -I -c 'import sys;sys.exit(0 if 729<=float(sys.argv[1])<=731 else 1)' "$d" && record LK "$b: RetainUntilDate is about 730 days out" PASS "$until ($d d)" || record LK "$b: RetainUntilDate is about 730 days out" FAIL "until=$until days=$d"
   o=$(rc_root rm "s/$b/$key" --version-id "$lv" --bypass); rcode=$?
-  { [ $rcode != 0 ] || echo "$o" | grep -qiE 'denied|forbid|protected|WORM|fail|retention|lock'; } && record LK "$b: delete with the governance bypass flag is refused" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)" || record LK "$b: delete with the governance bypass flag is refused" FAIL "$o"
+  if [ "$CTRL_OK" != 1 ]; then record LK "$b: delete with the governance bypass flag is refused" INSTR "the bypass flag is not shown to be effective (LKC)"
+  elif refused_by_retention "$rcode" "$o"; then record LK "$b: delete with the governance bypass flag is refused" PASS "exit=$rcode $(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)"
+  else record LK "$b: delete with the governance bypass flag is refused" FAIL "exit=$rcode $(printf '%s' "$o" | tr '\n' ' ' | cut -c1-200)"; fi
   o=$(rc_root retention info "s/$b/$key" --version-id "$lv" --json); printf '%s' "$o" | grep -qi compliance && record LK "$b: the object and its lock are still there after the bypass attempt" PASS ok || record LK "$b: the object and its lock are still there after the bypass attempt" FAIL "$(printf '%s' "$o" | cut -c1-160)"
 done
 
