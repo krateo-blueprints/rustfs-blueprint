@@ -78,6 +78,15 @@ for f in "$here"/helm/rustfs/files/*.sh; do sh -n "$f"; done; echo ok
 echo "== reconcile.sh raise-only rules against a stub rc, then the same test on mutants with each guard removed (must go red)"
 sh "$here/hack/test-reconcile.sh" || { echo "FAIL: reconcile unit test"; exit 1; }
 sh "$here/hack/test-reconcile-mutants.sh" || { echo "FAIL: a guard mutant survived"; exit 1; }
+echo "== every e2e group file has a CI job and the reverse (a mutant with an uncovered group must be refused)"
+"$here/hack/check-e2e-groups.sh" || { echo "FAIL: e2e groups and jobs differ"; exit 1; }
+m=$(mktemp -d); mkdir -p "$m/hack/e2e" "$m/.github/workflows"; cp "$here"/hack/check-e2e-groups.sh "$m/hack/"; cp "$here"/hack/e2e/group-*.sh "$m/hack/e2e/"; cp "$here/.github/workflows/e2e.yaml" "$m/.github/workflows/"
+: > "$m/hack/e2e/group-ZZ.sh"
+if "$m/hack/check-e2e-groups.sh" >/dev/null 2>&1; then echo "FAIL: a group file without a job was accepted"; exit 1; fi
+rm -f "$m/hack/e2e/group-ZZ.sh"; "$m/hack/check-e2e-groups.sh" >/dev/null || { echo "FAIL: the control copy was refused"; exit 1; }
+rm -rf "$m"; echo "uncovered group refused; the unmodified copy passes"
+echo "== shell syntax of the e2e scripts"
+for f in "$here"/hack/e2e.sh "$here"/hack/e2e/*.sh; do bash -n "$f"; done; echo ok
 echo "== helm unittest"
 helm unittest "$c"
 

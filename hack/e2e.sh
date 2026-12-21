@@ -11,6 +11,9 @@
 #   B  the bootstrap is idempotent (run again twice, nothing changes) and never shortens or changes a mode
 #   R  helm uninstall keeps the PVCs, the StorageClass, the root key and the identity Secrets; a reinstall sees the
 #      same data, the same locks and the same identities
+#  D, CAP, KO (own cluster each, run with E2E_ONLY=<name>; hack/e2e/group-<name>.sh): D a server loses its data (degraded reads and writes,
+#   healing, locks and legal holds unchanged, two other servers emptied after it), CAP a full store (client error, no partial object,
+#   recovery when space is added; E2E_NODE_TMPFS_MB sizes the volumes), KO the key service sealed while the store runs
 # Needs: docker, kind, kubectl, helm, jq, gpg, python3. Local runs go through ~/krateo/heavy.sh (one job per call).
 # Env: E2E_HOST_LEASE (path of host-lease.sh: books the host while the run lasts), E2E_LEASE_OWNER, OPENBAO_DIR (required: a checkout of the openbao chart repo; prints its commit), CLUSTER, KEEP=1 is NOT supported
 # (a cluster's life stays inside one run), CHART_REF=oci://... installs a published chart instead of the local package.
@@ -96,6 +99,17 @@ fi
 sec "kind cluster $CL"
 kind create cluster --name "$CL" --kubeconfig "$KUBECONFIG" --config "$here/hack/e2e/kind-config.yaml" --wait 180s >>"$LOG" 2>&1 || fatal run "kind create" "kind create cluster failed"
 CLUSTER_CREATED=1
+# E2E_NODE_TMPFS_MB=N: the store volumes live on a size-limited tmpfs of N MiB on every worker (the CAP group fills them;
+# kind's default local-path volumes share the host disk and ignore the PVC size). A StorageClass parameter points the store's
+# volumes at it, so the OpenBao volumes stay on the node disk. Works on any host where kind nodes are privileged containers.
+SC_PARAMS=null
+if [ -n "${E2E_NODE_TMPFS_MB:-}" ]; then
+  for n in $(kind get nodes --name "$CL" | grep worker); do
+    docker exec "$n" sh -c "mkdir -p /var/rustfs-data && mount -t tmpfs -o size=${E2E_NODE_TMPFS_MB}m tmpfs /var/rustfs-data" >>"$LOG" 2>&1 || fatal run tmpfs "could not mount the size-limited volume on $n"
+  done
+  SC_PARAMS='{nodePath: /var/rustfs-data}'
+  record run "the store volumes are a ${E2E_NODE_TMPFS_MB} MiB tmpfs on each worker" INFO "StorageClass parameter nodePath=/var/rustfs-data"
+fi
 [ "$(K get nodes --no-headers | wc -l | tr -d ' ')" = 5 ] || fatal run nodes "expected 5 nodes"
 for ns in $NS_BAO $NS $NS_A $NS_B $NS_O; do K create ns $ns >/dev/null; done
 K label ns $NS_A $NS_B store-client=true >/dev/null
@@ -195,7 +209,7 @@ rustfs:
   resources: {requests: {cpu: 50m, memory: 128Mi}}
 storageClass:
   provisioner: rancher.io/local-path
-  parameters: null
+  parameters: $SC_PARAMS
   allowVolumeExpansion: false
 buckets:
   - {name: pam-recordings, objectLock: {mode: COMPLIANCE, days: 730}}
@@ -332,6 +346,28 @@ K -n $NS_A exec c-recorder -- sh -c "echo other-payload-$MARK > /tmp/obj2"
 SHA=$(K -n $NS_A exec c-recorder -- sh -c "sha256sum /tmp/obj | cut -d' ' -f1")
 until2=$(date -u -v+2d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+2 days' +%Y-%m-%dT%H:%M:%SZ)
 
+# the root-credential rc inside store pod 0, and the exact-key version lookup (shared by the core groups and the D, CAP and KO groups)
+rc_root() { K -n $NS exec -c rustfs rustfs-0 -- sh -c 'RC_HOST_s="http://$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY@127.0.0.1:9000" RC_CONFIG_DIR=/tmp/rc /usr/bin/rc "$@"' rc "$@" 2>&1; }
+# Version ids of ONE exact key. "rc ls s/bucket/key --versions" treats the path as a prefix directory ("key/") and returns
+# an empty list for an object, so the bucket is listed (recursively) and the exact key is selected from the JSON.
+# Prints the ids one per line; prints nothing and returns nonzero when the listing is not complete, valid JSON.
+obj_versions() {
+  local out; out=$(rc_root ls "s/$1/" --versions --recursive --json) || true
+  printf '%s' "$out" | jq -r --arg k "$2" 'if .truncated == false then [.items[] | select(.key == $k) | .version_id] | .[] else error("truncated") end'
+}
+
+# E2E_ONLY=D|CAP|KO runs ONE of the separate groups on its own cluster and install (they are destructive: a server loses its
+# data, the store is filled, the key service is sealed) instead of the core groups below; CI runs each as its own job.
+if [ -n "${E2E_ONLY:-}" ]; then
+  case "$E2E_ONLY" in D|CAP|KO) ;; *) fatal run select "E2E_ONLY must be D, CAP or KO";; esac
+  [ -f "$here/hack/e2e/group-$E2E_ONLY.sh" ] || fatal run select "E2E_ONLY=$E2E_ONLY is not a group (hack/e2e/group-<name>.sh)"
+  sec "only group $E2E_ONLY"
+  # shellcheck source=/dev/null
+  . "$here/hack/e2e/group-$E2E_ONLY.sh"
+  DONE=1
+  exit 0
+fi
+
 # ---------------------------------------------------------------- A: Kubernetes auth
 sec "A: Kubernetes authentication to OpenBao"
 tokens=0
@@ -431,7 +467,6 @@ as ledger-reader s3api list-objects-v2 --bucket audit-export; denied && record G
 as ledger-reader s3api list-objects-v2 --bucket pam-recordings; denied && record G "ledger reader: list refused on pam-recordings" PASS ok || record G "ledger reader: list refused on pam-recordings" FAIL "$OUT"
 as ledger-reader s3api put-object --bucket erasure-ledger --key ledger/w --body /etc/hostname; denied && record G "ledger reader cannot write" PASS ok || record G "ledger reader cannot write" FAIL "$OUT"
 as verifier s3api head-object --bucket erasure-ledger --key ledger/e1; denied && record G "the audit verifier is refused on erasure-ledger" PASS ok || record G "the audit verifier is refused on erasure-ledger" FAIL "$OUT"
-rc_root() { K -n $NS exec -c rustfs rustfs-0 -- sh -c 'RC_HOST_s="http://$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY@127.0.0.1:9000" RC_CONFIG_DIR=/tmp/rc /usr/bin/rc "$@"' rc "$@" 2>&1; }
 if [ -n "$LVID" ]; then
   o=$(rc_root rm "s/erasure-ledger/ledger/e1" --version-id "$LVID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record G "root cannot delete a locked ledger entry" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-120)" || record G "root cannot delete a locked ledger entry" FAIL "$o"
   as ledger-reader s3api get-object --bucket erasure-ledger --key ledger/e1 /tmp/x; [ $RC = 0 ] && record G "the ledger entry is still there after the delete attempt" PASS ok || record G "the ledger entry is still there" FAIL "$OUT"
@@ -442,13 +477,6 @@ else record G "root delete attempt on a ledger entry" INSTR "no version id was r
 # rc sets x-amz-bypass-governance-retention from --bypass (rc crates/s3/src/client.rs: bypass_governance_retention(true)
 # in the delete paths, lines ~2796, ~2906 and ~6777, and crates/cli/src/commands/rm.rs:1419 maps args.bypass to it, at rc
 # main 2d3bff5; the image ships rc 0.1.38, so this control is what proves the flag for the shipped binary).
-# Version ids of ONE exact key. "rc ls s/bucket/key --versions" treats the path as a prefix directory ("key/") and returns
-# an empty list for an object, so the bucket is listed (recursively) and the exact key is selected from the JSON.
-# Prints the ids one per line; prints nothing and returns nonzero when the listing is not complete, valid JSON.
-obj_versions() {
-  local out; out=$(rc_root ls "s/$1/" --versions --recursive --json) || true
-  printf '%s' "$out" | jq -r --arg k "$2" 'if .truncated == false then [.items[] | select(.key == $k) | .version_id] | .[] else error("truncated") end'
-}
 sec "LKC: positive control, the bypass flag deletes a GOVERNANCE version"
 CTRL_OK=0
 o=$(rc_root bucket create s/lk-control --with-lock --ignore-existing); c1=$?
@@ -492,7 +520,6 @@ as copier s3api list-buckets; { echo "$OUT" | grep -q pam-recordings && echo "$O
 as recorder s3api put-object --bucket pam-recordings --key c/bad --body /tmp/obj --checksum-sha256 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; [ $RC != 0 ] && record L "a wrong sha256 on PUT is rejected" PASS "$(printf '%s' "$OUT" | cut -c1-120)" || record L "a wrong sha256 on PUT is rejected" FAIL "accepted"
 as copier s3api list-object-versions --bucket pam-recordings --prefix c/bad; echo "$OUT" | grep -q '"Key"' && record L "the rejected PUT left no object" FAIL "$OUT" || record L "the rejected PUT left no object" PASS ok
 # root cannot break COMPLIANCE or a legal hold: run rc inside a store pod, the credential never leaves the pod
-rc_root() { K -n $NS exec -c rustfs rustfs-0 -- sh -c 'RC_HOST_s="http://$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY@127.0.0.1:9000" RC_CONFIG_DIR=/tmp/rc /usr/bin/rc "$@"' rc "$@" 2>&1; }
 HVID=$(K -n $NS_B exec c-copier -- aws s3api list-object-versions --bucket pam-recordings --prefix s/default --query 'Versions[0].VersionId' --output text 2>/dev/null)
 o=$(rc_root rm "s/pam-recordings/s/explicit" --version-id "$VID"); echo "$o" | grep -qiE 'lock|retention|denied|forbid|protected|WORM|fail' && record L "root cannot delete a COMPLIANCE version" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)" || record L "root cannot delete a COMPLIANCE version" FAIL "$o"
 o=$(rc_root rm "s/pam-recordings/s/explicit" --version-id "$VID" --bypass); rcode=$?; if [ "$CTRL_OK" != 1 ]; then record L "root cannot delete with the governance bypass flag" INSTR "the bypass flag is not shown to be effective (LKC)"; elif refused_by_retention "$rcode" "$o"; then record L "root cannot delete with the governance bypass flag" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-120)"; else record L "root cannot delete with the governance bypass flag" FAIL "exit=$rcode $o"; fi

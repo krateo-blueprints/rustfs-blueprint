@@ -32,12 +32,34 @@ env:
   HELM_SHA256: a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
   # the openbao chart the e2e installs next to the store (public repo); a commit, not a branch
   OPENBAO_REF: b1b258d3145e19121b2a2204acb8a23860a3e5e8
-  EXPECTED_GROUPS: "run K OB A S L LK LKC G V N B R X"
 
 jobs:
+  # every hack/e2e/group-<name>.sh has a matrix entry below and the reverse, so a group cannot be added and never run
+  covered:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Every separate group file has a job, every job has a group file
+        run: hack/check-e2e-groups.sh
+
+  # The core groups share one install and run in order in one job. D (a server loses its data), CAP (a full store) and KO
+  # (the key service is sealed) are destructive, so each has its own cluster and install in its own parallel job.
   e2e:
+    name: e2e (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: core, only: "", tmpfs: "", groups: "run K OB A S L LK LKC G V N B R X"}
+          - {name: D, only: D, tmpfs: "", groups: "run K OB D"}
+          - {name: CAP, only: CAP, tmpfs: "160", groups: "run K OB CAP"}
+          - {name: KO, only: KO, tmpfs: "", groups: "run K OB KO"}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -74,10 +96,14 @@ jobs:
         env:
           OPENBAO_DIR: ${{ runner.temp }}/openbao
           E2E_LOG: ${{ runner.temp }}/e2e.log
+          E2E_ONLY: ${{ matrix.only }}
+          E2E_NODE_TMPFS_MB: ${{ matrix.tmpfs }}
         run: bash hack/e2e.sh
 
       - name: Every expected group reports PASS in the summary
         if: always()
+        env:
+          EXPECTED_GROUPS: ${{ matrix.groups }}
         run: |
           set -u
           log=$RUNNER_TEMP/e2e.log
@@ -87,7 +113,7 @@ jobs:
             grep -qE "^\[e2e [0-9:]+\] $g: PASS \(pass=[0-9]+ fail=0 instrument=0\)" "$log" || { echo "group $g did not report PASS"; bad=1; }
           done
           grep -qE '^\[e2e [0-9:]+\] OVERALL: PASS$' "$log" || { echo "OVERALL is not PASS"; bad=1; }
-          { echo '### e2e groups'; echo '```'; grep -E '^\[e2e [0-9:]+\] ([A-Za-z]+: (PASS|FAIL|INSTRUMENT)|OVERALL)' "$log" | sed -E 's/^\[e2e [0-9:]+\] //'; echo '```'
+          { echo '### e2e groups (${{ matrix.name }})'; echo '```'; grep -E '^\[e2e [0-9:]+\] ([A-Za-z]+: (PASS|FAIL|INSTRUMENT)|OVERALL)' "$log" | sed -E 's/^\[e2e [0-9:]+\] //'; echo '```'
             echo '### Object Lock lines'; echo '```'; grep -E '\] (LK|LKC) / ' "$log" | cut -c1-300; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $bad
 
@@ -106,7 +132,7 @@ jobs:
         if: always() && steps.scan.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
-          name: e2e-log
+          name: e2e-log-${{ matrix.name }}
           path: ${{ runner.temp }}/e2e.log
           retention-days: 14
           if-no-files-found: warn
