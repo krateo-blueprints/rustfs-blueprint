@@ -18,11 +18,16 @@ for i in 1 2 3; do
   [ $RC = 0 ] && OLD="$OLD cap/old$i:$(printf '%s\n' "$OUT" | head -1)" || record CAP "control: a write succeeds while there is space (old$i)" INSTR "$OUT"
 done
 [ "$(printf '%s\n' $OLD | grep -c .)" = 3 ] && record CAP "control: writes succeed while there is space (3 older objects)" PASS ok
+# incomplete multipart uploads are counted where the server stages them: one directory per upload under .rustfs.sys/multipart on each drive
+mpu_count() { local t=0 n p; for p in 0 1 2 3; do n=$(K -n $NS exec -c rustfs rustfs-$p -- sh -c 'find /data/.rustfs.sys/multipart -mindepth 2 -maxdepth 2 -type d 2>/dev/null | wc -l' 2>/dev/null | tr -d ' \r\n'); t=$((t + ${n:-0})); done; echo $t; }
+tmp_count() { local t=0 n p; for p in 0 1 2 3; do n=$(K -n $NS exec -c rustfs rustfs-$p -- sh -c 'find /data/.rustfs.sys/tmp -type f 2>/dev/null | wc -l' 2>/dev/null | tr -d ' \r\n'); t=$((t + ${n:-0})); done; echo $t; }
+MPU0=$(mpu_count); TMP0=$(tmp_count)
 # control for the incomplete-upload check: an upload that is started and never finished MUST show in the listing
 as recorder s3api create-multipart-upload --bucket pam-recordings --key cap/ctl-mpu
 CTL_UPLOAD=$(printf '%s' "$OUT" | sed -n 's/.*"UploadId": *"\([^"]*\)".*/\1/p' | head -1)
-o=$(rc_root ls s/pam-recordings/ --incomplete 2>&1)
-{ [ -n "$CTL_UPLOAD" ] && printf '%s' "$o" | grep -q 'cap/ctl-mpu'; } && record CAP "control: an unfinished multipart upload shows in 'rc ls --incomplete'" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-120)" || record CAP "control: an unfinished multipart upload shows in 'rc ls --incomplete'" INSTR "upload id '${CTL_UPLOAD}' listing: $(printf '%s' "$o" | tr '\n' ' ' | cut -c1-200)"
+MPU1=$(mpu_count)
+{ [ -n "$CTL_UPLOAD" ] && [ "$MPU1" -gt "$MPU0" ]; } 2>/dev/null && record CAP "control: an unfinished multipart upload shows in the staging area (directories on all drives: $MPU0 -> $MPU1)" PASS "upload id $(printf '%s' "$CTL_UPLOAD" | cut -c1-12)..." || record CAP "control: an unfinished multipart upload shows in the staging area" INSTR "upload id '${CTL_UPLOAD}' staging directories $MPU0 -> $MPU1"
+record CAP "rc ls --incomplete shows the control upload" INFO "$(rc_root ls s/pam-recordings/ --incomplete 2>&1 | tr '\n' ' ' | cut -c1-200)"
 
 # ---- fill
 log "CAP: filling with ${FILL}-byte objects, at most $MAXN"
@@ -49,11 +54,9 @@ v0=$(obj_versions pam-recordings cap/f0)
 [ "$(printf '%s\n' "$v0" | grep -c .)" = 1 ] && record CAP "control: the same lookup finds the first stored object (exactly one version)" PASS ok || record CAP "control: the version lookup finds a stored object" INSTR "got: $v0"
 OUT=$(K -n $NS_A exec c-recorder -- sh -c "head -c 31457280 /dev/urandom > /tmp/big; aws s3 cp /tmp/big s3://pam-recordings/cap/big --only-show-errors 2>&1; echo rc=\$?; rm -f /tmp/big")
 printf '%s' "$OUT" | grep -q 'rc=0' && record CAP "a 30 MiB multipart upload while full" FAIL "it succeeded: $OUT" || record CAP "a 30 MiB multipart upload while full is refused" PASS "$(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-200)"
-o=$(rc_root ls s/pam-recordings/ --incomplete 2>&1)
-printf '%s' "$o" | grep -q 'cap/ctl-mpu' || record CAP "control: the unfinished upload is still listed" INSTR "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-200)"
-printf '%s' "$o" | grep -q 'cap/big' && record CAP "no incomplete multipart upload is left by the refused upload" FAIL "$(printf '%s' "$o" | grep 'cap/big' | head -2 | tr '\n' ' ')" || record CAP "no incomplete multipart upload is left by the refused upload (cap/big)" PASS "listing has the control upload only"
-tmpf=""; for p in 0 1 2 3; do tmpf="$tmpf $(K -n $NS exec -c rustfs rustfs-$p -- sh -c 'find /data -path "*/.rustfs.sys/tmp/*" -type f 2>/dev/null | wc -l' 2>&1 | tr -d ' \r\n')"; done
-record CAP "files under .rustfs.sys/tmp on the 4 servers after the refusals" INFO "$tmpf"
+MPU2=$(mpu_count)
+[ "$MPU2" = "$MPU1" ] && record CAP "no incomplete multipart upload is left by the refused 30 MiB upload (staging directories $MPU1 before, $MPU2 after; the control upload is the only one)" PASS "$MPU2" || record CAP "no incomplete multipart upload is left by the refused upload" FAIL "staging directories $MPU1 -> $MPU2"
+record CAP "files under .rustfs.sys/tmp on the 4 servers (total) before the fill and after the refusals" INFO "$TMP0 -> $(tmp_count)"
 
 # ---- older objects are readable and identical while full
 bad=""
@@ -63,11 +66,12 @@ for k in cap/f0 cap/f$((FIRSTFAIL - 1)); do got=$(sha_of recorder pam-recordings
 o=$(rc_root rm "s/pam-recordings/cap/f0" --version-id "$v0"); printf '%s' "$o" | grep -qiE 'retention|lock|denied' && record CAP "space cannot be freed: a plain delete of a stored object is refused by the COMPLIANCE lock (nothing further was tried)" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-120)" || record CAP "a plain delete while full" FAIL "$o"
 
 # ---- the signals
-logs=""; for p in 0 1 2 3; do logs="$logs$(K -n $NS logs rustfs-$p -c rustfs --tail=400 2>&1 | grep -iE 'no space|space|full|ENOSPC|capacity|disk' | grep -v '^$' | tail -3 | cut -c1-220)
-"; done
-record CAP "server log lines about space (last 3 per server, cut)" INFO "$(printf '%s' "$logs" | head -8 | tr '\n' '|')"
-record CAP "rc admin info after the refusal" INFO "$(rc_root admin info s 2>&1 | tr '\n' ' ' | cut -c1-500)"
-record CAP "rc admin diagnostics / metrics listing" INFO "$(rc_root admin metrics --help 2>&1 | sed -n 1,12p | tr '\n' ' ' | cut -c1-300)"
+for p in 0 1 2 3; do K -n $NS logs rustfs-$p -c rustfs --tail=800 2>&1 | jq -Rr 'fromjson? | select(.level=="WARN" or .level=="ERROR") | "\(.level) \(.message) op=\(.operation // "") err=\(.error // .reason // "")"' 2>/dev/null; done | cut -c1-230 | sort | uniq -c | sort -rn | head -6 > "$WORK/cap-signals.txt"
+record CAP "server log: the most frequent WARN/ERROR lines while full (count, level, message, operation, error)" INFO "$(tr -s ' ' < "$WORK/cap-signals.txt" | tr '\n' '|' | cut -c1-900)"
+n=0; for p in 0 1 2 3; do c=$(K -n $NS logs rustfs-$p -c rustfs --tail=2000 2>&1 | grep -ciE 'no space left|ENOSPC|disk full|StorageFull|insufficient'); n=$((n + c)); done
+record CAP "log lines naming 'no space', ENOSPC, 'disk full', 'StorageFull' or 'insufficient' (4 servers, last 2000 lines each)" INFO "$n"
+record CAP "rc admin info storage after the refusal" INFO "$(rc_root admin info storage s 2>&1 | tr -s ' \n' ' ' | cut -c1-700)"
+record CAP "rc admin metrics snapshot after the refusal" INFO "$(rc_root admin metrics s 2>&1 | tr -s ' \n' ' ' | cut -c1-500)"
 ready=$(K -n $NS get sts rustfs -o jsonpath='{.status.readyReplicas}'); record CAP "pods Ready while full" INFO "$ready of 4, restarts: $(K -n $NS get pods -l app.kubernetes.io/name=rustfs -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount} {end}')"
 
 # ---- recovery: space is added (the limit of every volume is raised)
@@ -90,3 +94,4 @@ OUT=$(K -n $NS_A exec c-recorder -- sh -c "head -c 31457280 /dev/urandom > /tmp/
 [ $RC = 0 ] && record CAP "after recovery: the 30 MiB multipart upload that was refused now succeeds" PASS ok || record CAP "after recovery: the multipart upload succeeds" FAIL "$OUT"
 as recorder s3api abort-multipart-upload --bucket pam-recordings --key cap/ctl-mpu --upload-id "$CTL_UPLOAD"
 [ $RC = 0 ] && record CAP "the control upload is aborted" PASS ok || record CAP "the control upload is aborted" INFO "$OUT"
+[ "$(mpu_count)" = "$MPU0" ] && record CAP "after the abort the staging area is back to its start ($MPU0 directories)" PASS ok || record CAP "after the abort the staging area is back to its start" INFO "$MPU0 -> $(mpu_count)"

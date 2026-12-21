@@ -145,6 +145,8 @@ sleep 90
 record D "two servers emptied at once: the two pods after 90 s" INFO "$(K -n $NS get pods -o wide | awk 'NR>1{print $1,$2,$3,$4}' | tr '\n' '|')"
 for p in 1 2; do { echo "--- D: logs of rustfs-$p after the double wipe"; K -n $NS logs rustfs-$p -c rustfs --tail=25 2>&1; K -n $NS logs rustfs-$p -c rustfs --previous --tail=25 2>&1; } | scrub >> "$LOG"; done
 record D "two servers emptied at once: startup log of server 1 (last 3 lines, cut)" INFO "$({ K -n $NS logs rustfs-1 -c rustfs --previous --tail=3 2>&1 || K -n $NS logs rustfs-1 -c rustfs --tail=3 2>&1; } | cut -c1-260 | tr '\n' '|')"
+q=$({ K -n $NS logs rustfs-1 -c rustfs --previous --tail=200 2>&1; K -n $NS logs rustfs-1 -c rustfs --tail=200 2>&1; } | jq -Rr 'fromjson? | select(.state=="write_quorum_unavailable") | "\(.message): object \(.object) write_quorum=\(.write_quorum) available_writers=\(.available_writers)"' 2>/dev/null | sort -u | head -2 | tr '\n' '|')
+record D "two servers emptied at once: why a restarted server cannot start (from its log)" INFO "${q:-no write_quorum_unavailable line found}"
 if wait_ready 300s; then
   if wait_heal "both" 1 2 3; then record D "two servers emptied at once: the set recovers" INFO "Ready and healed, self-heal=$HEAL_AUTO, ${HEAL_SECS}s after Ready"
   else record D "two servers emptied at once: the set recovers" INFO "Ready but not healed: 0=$(shards 0) 1=$(shards 1) 2=$(shards 2) 3=$(shards 3)"; fi
