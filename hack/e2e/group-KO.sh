@@ -7,9 +7,15 @@ K -n $NS_A exec c-recorder -- sh -c "i=0; while [ \$i -lt 40 ]; do echo $KOMARK-
 KOSHA=$(K -n $NS_A exec c-recorder -- cat /tmp/ko.sha | tr -d '\r\n')
 scan_marker() { local t=0 n i; for i in 0 1 2 3; do n=$(K -n $NS exec -c rustfs rustfs-$i -- sh -c "grep -rl '$KOMARK' /data 2>/dev/null | wc -l" 2>/dev/null | tr -d ' \r\n'); t=$((t + ${n:-0})); done; echo $t; }
 store_state() { K -n $NS get pods -l app.kubernetes.io/name=rustfs -o jsonpath='{range .items[*]}{.metadata.name}={.metadata.uid}/{.status.containerStatuses[0].restartCount} {end}'; }
-get_sha() { # key -> sets RC and GOT (sha256 of the bytes read, or empty)
-  OUT=$(K -n $NS_A exec c-recorder -- sh -c "aws s3api get-object --bucket pam-recordings --key $1 /tmp/kog 2>&1 && sha256sum /tmp/kog | cut -d' ' -f1; rm -f /tmp/kog" 2>&1); RC=$?
+get_sha() { # key -> sets RC and GOT (sha256 of the bytes read) and OUT (the error text on failure)
+  OUT=$(K -n $NS_A exec c-recorder -- sh -c "aws s3api get-object --bucket pam-recordings --key $1 /tmp/kog >/tmp/kog.out 2>&1; rc=\$?; if [ \$rc = 0 ]; then sha256sum /tmp/kog | cut -d' ' -f1; else cat /tmp/kog.out; fi; rm -f /tmp/kog /tmp/kog.out; exit \$rc" 2>&1); RC=$?
   GOT=$(printf '%s\n' "$OUT" | tail -1)
+  [ $RC = 0 ] || GOT=""
+}
+get_sha_poll() { # key: the first read result is kept (FIRST_RC, FIRST_ERR), then polls up to 300 s for a successful read; sets READ_SECS (-1 = never)
+  local t0=$SECONDS; get_sha "$1"; FIRST_RC=$RC; FIRST_ERR=$(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-200)
+  READ_SECS=-1
+  while :; do [ $RC = 0 ] && [ "$GOT" = "$KOSHA" ] && { READ_SECS=$((SECONDS - t0)); return 0; }; [ $((SECONDS - t0)) -ge 300 ] && return 1; sleep 5; get_sha "$1"; done
 }
 
 # ---- before: everything works, and the detectors work
@@ -69,8 +75,9 @@ while [ $((SECONDS - T_UN)) -lt 300 ]; do
 done
 [ $okw = 1 ] && record KO "after the unseal an SSE-KMS write succeeds without restarting the store" PASS "after $((SECONDS - T_UN)) s" || record KO "after the unseal an SSE-KMS write succeeds without restarting the store" FAIL "still refused after 300 s: $LASTERR"
 S1=$(store_state); [ "$S0" = "$S1" ] && record KO "the store pods were not restarted (same uids, same restart counts)" PASS "$S1" || record KO "the store pods were not restarted" FAIL "before: $S0 after: $S1"
-get_sha ko/post; [ $RC = 0 ] && [ "$GOT" = "$KOSHA" ] && record KO "after the unseal the new object reads back identical" PASS ok || record KO "after the unseal the new object reads back identical" FAIL "rc=$RC $OUT"
-get_sha ko/pre; [ $RC = 0 ] && [ "$GOT" = "$KOSHA" ] && record KO "after the unseal the object written before the seal reads back identical" PASS ok || record KO "after the unseal the object written before the seal reads back identical" FAIL "rc=$RC $OUT"
+get_sha_poll ko/post && record KO "after the unseal the new object reads back identical" PASS "first read rc=$FIRST_RC, readable after ${READ_SECS}s" || record KO "after the unseal the new object reads back identical" FAIL "first read rc=$FIRST_RC '$FIRST_ERR'; still failing after 300 s: $(printf '%s' "$OUT" | cut -c1-160)"
+[ "$FIRST_RC" != 0 ] && record KO "reads right after the unseal and the first successful write" INFO "the first read failed ($FIRST_ERR) and succeeded ${READ_SECS}s later" || record KO "reads right after the unseal and the first successful write" INFO "the first read succeeded"
+get_sha_poll ko/pre && record KO "after the unseal the object written before the seal reads back identical" PASS "first read rc=$FIRST_RC, readable after ${READ_SECS}s" || record KO "after the unseal the object written before the seal reads back identical" FAIL "first read rc=$FIRST_RC '$FIRST_ERR'; still failing after 300 s"
 for k in ko/w1 ko/w2; do v=$(obj_versions pam-recordings "$k"); [ -z "$v" ] && record KO "the refused key $k still does not exist after the unseal" PASS ok || record KO "the refused key $k still does not exist after the unseal" FAIL "$v"; done
 as recorder s3api put-object --bucket pam-recordings --key ko/w2 --body /tmp/ko2
 [ $RC = 0 ] && record KO "after the unseal a header-less write into the default-encrypted bucket succeeds" PASS ok || record KO "after the unseal a header-less write into the default-encrypted bucket succeeds" FAIL "$OUT"

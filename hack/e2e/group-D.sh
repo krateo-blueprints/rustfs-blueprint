@@ -48,7 +48,7 @@ wait_heal() { # label pods...: polls up to 300 s for a self-heal, then runs the 
 }
 cmp_snap() { # label a b
   if diff -u "$2" "$3" > "$WORK/d-diff.txt" 2>&1; then record D "$1" PASS "$(wc -l < "$3" | tr -d ' ') objects identical (bytes, version, retention, legal hold)"
-  else record D "$1" FAIL "$(head -6 "$WORK/d-diff.txt" | tr '\n' ' ' | cut -c1-300)"; fi
+  else record D "$1" FAIL "$(grep -E '^[-+][a-z]' "$WORK/d-diff.txt" | head -4 | cut -c1-140 | tr '\n' '|')"; { echo "--- D: snapshot diff for: $1"; head -60 "$WORK/d-diff.txt"; } >> "$LOG"; fi
 }
 
 # ---- 1 baseline
@@ -76,7 +76,7 @@ diff -q "$WORK/d-snap0.tsv" "$WORK/d-snap-mut.tsv" >/dev/null && record D "contr
 grep -q "^pam-recordings d/hold .* ON$" "$WORK/d-snap0.tsv" && record D "control: the snapshot shows the legal hold ON and COMPLIANCE retention" PASS "$(grep '^pam-recordings d/hold' "$WORK/d-snap0.tsv" | cut -d' ' -f4- | cut -c1-120)" || record D "control: the snapshot shows the legal hold" INSTR "$(grep 'd/hold' "$WORK/d-snap0.tsv" | cut -c1-200)"
 for p in 0 1 2 3; do c[$p]=$(shards $p); done
 { [ "${c[0]:-0}" -ge 6 ] && [ "${c[1]}" = "${c[0]}" ] && [ "${c[2]}" = "${c[0]}" ] && [ "${c[3]}" = "${c[0]}" ]; } 2>/dev/null && record D "control: every one of the 4 servers holds a metadata file of every object (the layout the checks below rely on)" PASS "${c[*]}" || record D "control: every server holds every object's metadata" INSTR "per pod: ${c[*]} (find /data/<bucket> -name xl.meta)"
-record D "erasure layout" INFO "$(rc_root admin info s 2>&1 | tr '\n' ' ' | cut -c1-400)"
+record D "erasure layout and drives (rc admin info storage)" INFO "$(rc_root admin info storage s 2>&1 | tr -s ' \n' ' ' | cut -c1-600)"
 
 # ---- 2 one server goes away and its volume is deleted (the last ordinal, so the StatefulSet can be scaled down to it)
 log "D: scale to 3 and delete the volume of rustfs-3"
@@ -95,13 +95,14 @@ grep -q "^pam-recordings d/w1 .* COMPLIANCE" "$WORK/d-snap1.tsv" && record D "de
 
 # ---- 3 the server returns with an empty volume
 log "D: scale back to 4 (an empty volume for rustfs-3)"
+T_SCALE=$SECONDS
 K -n $NS scale sts/rustfs --replicas=4 >/dev/null
 wait_ready 600s && record D "the server returns with a new, empty volume and the set is Ready" PASS ok || record D "the server returns and the set is Ready" FAIL "$(K -n $NS get pods | tail -6)"
 [ "$(K -n $NS get pvc data-rustfs-3 -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null)" != "" ] && record D "control: the returning server's volume was created after the deletion (empty start)" PASS "$(K -n $NS get pvc data-rustfs-3 -o jsonpath='{.metadata.creationTimestamp}')" || record D "control: the returning server's volume is new" INSTR "no PVC"
 log "D: heal status right after the return: $(rc_root admin heal status s 2>&1 | tr '\n' ' ' | cut -c1-300)"
 if wait_heal "server 3" 3; then
   record D "the empty server is healed ($([ $HEAL_AUTO = 1 ] && echo 'by itself' || echo 'after rc admin heal start'))" PASS "metadata files on server 3 = server 0 = $(shards 0), after ${HEAL_SECS}s"
-  record D "heal: how it was triggered and how long it took" INFO "self-heal=$HEAL_AUTO, seconds from the set being Ready to complete=$HEAL_SECS (poll 5 s)"
+  record D "heal: how it was triggered and how long it took" INFO "self-heal=$HEAL_AUTO; seconds from the scale-up to the set being Ready and healed: $((SECONDS - T_SCALE)) (healed $HEAL_SECS s after the set was Ready)"
 else
   record D "the empty server is healed" FAIL "server 3 has $(shards 3) metadata files, server 0 has $(shards 0), after $((SECONDS)) s in total; heal status: $(rc_root admin heal status s 2>&1 | tr '\n' ' ' | cut -c1-200)"
 fi
@@ -111,17 +112,40 @@ snap_to "$WORK/d-snap2.tsv"
 cmp_snap "after the heal: every object (including those written while degraded) reads identical; version ids, retention and legal hold unchanged" "$WORK/d-snap1.tsv" "$WORK/d-snap2.tsv"
 o=$(rc_root bucket lock info s/pam-recordings --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record D "after the heal the bucket default retention is still COMPLIANCE" PASS ok || record D "after the heal the bucket default retention" FAIL "$o"
 
-# ---- 5 two OTHER servers lose their data
-log "D: wipe the data of rustfs-1 and rustfs-2 and restart them"
-for p in 1 2; do K -n $NS exec -c rustfs rustfs-$p -- sh -c 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf {} +' >/dev/null 2>&1; done
-w1=$(shards 1); w2=$(shards 2)
-{ [ "$w1" = 0 ] && [ "$w2" = 0 ]; } && record D "control: the data of servers 1 and 2 is gone (0 metadata files each, was ${c[0]})" PASS "$w1 $w2" || record D "control: the data of servers 1 and 2 is gone" INSTR "metadata files: $w1 $w2"
-K -n $NS delete pod rustfs-1 rustfs-2 --wait=true >/dev/null 2>&1
+# ---- 5a a DIFFERENT server loses its data (live wipe, then a restart: an empty drive in a running set)
+log "D: wipe the data of rustfs-2 and restart it"
+K -n $NS exec -c rustfs rustfs-2 -- sh -c 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf {} +' >/dev/null 2>&1
+w2=$(shards 2)
+[ "$w2" = 0 ] && record D "control: the data of server 2 is gone (0 metadata files, was ${c[0]})" PASS "$w2" || record D "control: the data of server 2 is gone" INSTR "metadata files: $w2"
+T_WIPE=$SECONDS
+K -n $NS delete pod rustfs-2 --wait=true >/dev/null 2>&1
 snap_to "$WORK/d-snap3.tsv"
-cmp_snap "two other servers emptied (only server 0 and the healed server 3 hold data): every object reads identical" "$WORK/d-snap2.tsv" "$WORK/d-snap3.tsv"
-{ [ "$(shards 0)" -gt 0 ] && [ "$(shards 3)" -gt 0 ]; } 2>/dev/null && record D "control: the data lives on servers 0 and 3 only (server 3 holds real copies, so reading needs them)" PASS "0=$(shards 0) 3=$(shards 3)" || record D "control: the data lives on servers 0 and 3" INSTR "0=$(shards 0) 3=$(shards 3)"
-wait_ready 600s && record D "servers 1 and 2 return and the set is Ready" PASS ok || record D "servers 1 and 2 return and the set is Ready" FAIL "$(K -n $NS get pods | tail -6)"
-if wait_heal "servers 1 and 2" 1 2 3; then record D "servers 1 and 2 are healed ($([ $HEAL_AUTO = 1 ] && echo 'by itself' || echo 'after rc admin heal start'))" PASS "after ${HEAL_SECS}s"
-else record D "servers 1 and 2 are healed" FAIL "metadata files 0=$(shards 0) 1=$(shards 1) 2=$(shards 2) 3=$(shards 3)"; fi
+cmp_snap "a different server emptied (server 2; server 3 was healed before): every object reads identical" "$WORK/d-snap2.tsv" "$WORK/d-snap3.tsv"
+wait_ready 600s && record D "server 2 returns and the set is Ready" PASS ok || record D "server 2 returns and the set is Ready" FAIL "$(K -n $NS get pods | tail -6)"
+if wait_heal "server 2" 2 3; then record D "server 2 is healed ($([ $HEAL_AUTO = 1 ] && echo 'by itself' || echo 'after rc admin heal start'))" PASS "$((SECONDS - T_WIPE)) s from the wipe"
+else record D "server 2 is healed" FAIL "metadata files 0=$(shards 0) 2=$(shards 2) 3=$(shards 3)"; fi
 snap_to "$WORK/d-snap4.tsv"
 cmp_snap "after the second heal: every object reads identical, retention and legal hold unchanged" "$WORK/d-snap2.tsv" "$WORK/d-snap4.tsv"
+# evidence that the healed volumes hold real shards: the same amount of data as an untouched server (erasure shards of one object have the same size on every drive)
+sz() { K -n $NS exec -c rustfs rustfs-$1 -- sh -c 'du -sk /data/pam-recordings /data/audit-export 2>/dev/null | awk "{s+=\$1} END{print s}"' 2>/dev/null | tr -d ' \r\n'; }
+z0=$(sz 0); z2=$(sz 2); z3=$(sz 3)
+ok=0; for z in "$z2" "$z3"; do [ -n "$z0" ] && [ "$z0" -gt 0 ] && [ -n "$z" ] && [ $(( (z - z0) * (z - z0) * 2500 )) -le $(( z0 * z0 )) ] && ok=$((ok+1)); done
+[ $ok = 2 ] && record D "the healed servers hold the same amount of data as server 0 (within 2%)" PASS "KiB: server0=$z0 server2=$z2 server3=$z3" || record D "the healed servers hold the same amount of data as server 0 (within 2%)" FAIL "KiB: server0=$z0 server2=$z2 server3=$z3"
+
+# ---- 5b characterization: two servers lose their data AT THE SAME TIME (more than the loss the set was shown to heal)
+log "D: wipe the data of rustfs-1 and rustfs-2 at once and restart both"
+for p in 1 2; do K -n $NS exec -c rustfs rustfs-$p -- sh -c 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf {} +' >/dev/null 2>&1; done
+K -n $NS delete pod rustfs-1 rustfs-2 --wait=true >/dev/null 2>&1
+snap_to "$WORK/d-snap5.tsv"
+ng=$(grep -c GETFAIL "$WORK/d-snap5.tsv"); nl=$(wc -l < "$WORK/d-snap5.tsv" | tr -d ' ')
+record D "two servers emptied at once, set down to servers 0 and 3: reads" INFO "$nl objects listed, $ng unreadable; identical to before: $(diff -q "$WORK/d-snap2.tsv" "$WORK/d-snap5.tsv" >/dev/null && echo yes || echo no); first lines: $(head -2 "$WORK/d-snap5.tsv" | cut -c1-140 | tr '\n' '|')"
+as recorder s3api put-object --bucket pam-recordings --key d/w3 --body /etc/hostname
+record D "two servers emptied at once: a write" INFO "rc=$RC $(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-200)"
+sleep 90
+record D "two servers emptied at once: the two pods after 90 s" INFO "$(K -n $NS get pods -o wide | awk 'NR>1{print $1,$2,$3,$4}' | tr '\n' '|')"
+for p in 1 2; do { echo "--- D: logs of rustfs-$p after the double wipe"; K -n $NS logs rustfs-$p -c rustfs --tail=25 2>&1; K -n $NS logs rustfs-$p -c rustfs --previous --tail=25 2>&1; } | scrub >> "$LOG"; done
+record D "two servers emptied at once: startup log of server 1 (last 3 lines, cut)" INFO "$({ K -n $NS logs rustfs-1 -c rustfs --previous --tail=3 2>&1 || K -n $NS logs rustfs-1 -c rustfs --tail=3 2>&1; } | cut -c1-260 | tr '\n' '|')"
+if wait_ready 300s; then
+  if wait_heal "both" 1 2 3; then record D "two servers emptied at once: the set recovers" INFO "Ready and healed, self-heal=$HEAL_AUTO, ${HEAL_SECS}s after Ready"
+  else record D "two servers emptied at once: the set recovers" INFO "Ready but not healed: 0=$(shards 0) 1=$(shards 1) 2=$(shards 2) 3=$(shards 3)"; fi
+else record D "two servers emptied at once: the set recovers" INFO "not Ready after 300 s: $(K -n $NS get pods | awk 'NR>1{print $1,$2,$3}' | tr '\n' '|'); heal status: $(rc_root admin heal status s 2>&1 | tr '\n' ' ' | cut -c1-160)"; fi

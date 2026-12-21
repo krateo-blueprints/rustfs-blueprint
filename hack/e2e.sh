@@ -107,6 +107,11 @@ if [ -n "${E2E_NODE_TMPFS_MB:-}" ]; then
   for n in $(kind get nodes --name "$CL" | grep worker); do
     docker exec "$n" sh -c "mkdir -p /var/rustfs-data && mount -t tmpfs -o size=${E2E_NODE_TMPFS_MB}m tmpfs /var/rustfs-data" >>"$LOG" 2>&1 || fatal run tmpfs "could not mount the size-limited volume on $n"
   done
+  # the provisioner refuses a StorageClass nodePath that is not in its config: add it next to the default path
+  cfg=$(K -n local-path-storage get cm local-path-config -o jsonpath='{.data.config\.json}') || fatal run tmpfs "cannot read the local-path-provisioner config"
+  newcfg=$(printf '%s' "$cfg" | jq -c '.nodePathMap |= map(.paths += ["/var/rustfs-data"])') || fatal run tmpfs "cannot extend the local-path-provisioner config"
+  K -n local-path-storage patch cm local-path-config --type merge -p "$(jq -nc --arg c "$newcfg" '{data: {"config.json": $c}}')" >>"$LOG" 2>&1 || fatal run tmpfs "cannot patch the local-path-provisioner config"
+  sleep 15   # the provisioner reloads its config file
   SC_PARAMS='{nodePath: /var/rustfs-data}'
   record run "the store volumes are a ${E2E_NODE_TMPFS_MB} MiB tmpfs on each worker" INFO "StorageClass parameter nodePath=/var/rustfs-data"
 fi
