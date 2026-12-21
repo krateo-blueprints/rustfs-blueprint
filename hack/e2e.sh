@@ -30,6 +30,7 @@ CERT_MANAGER_VERSION=${CERT_MANAGER_VERSION:-v1.22.0}
 NS_BAO=bao; NS=store; NS_A=app-a; NS_B=app-b; NS_O=other
 AWSCLI_IMAGE=amazon/aws-cli:2.22.35@sha256:6977c83ae3dc99f28fcf8276b9ea5eec33833cd5be40574b34112e98113ec7a2
 BUSYBOX_IMAGE=busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+BUCKETS="pam-recordings audit-export erasure-ledger"   # every bucket in the values list; the LK group below checks each one the same way
 IDS="recorder reader holder writer verifier copier scoped ledger-writer ledger-reader"
 ALLID="$NS_A/recorder $NS_A/reader $NS_A/holder $NS_B/writer $NS_B/verifier $NS_B/copier $NS_B/scoped $NS_B/ledger-writer $NS_B/ledger-reader"
 CLUSTER_CREATED=0
@@ -73,6 +74,10 @@ BAO_COMMIT=$(git -C "$OPENBAO_DIR" rev-parse HEAD 2>/dev/null || echo unknown)
 BAO_BRANCH=$(git -C "$OPENBAO_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
 log "openbao chart: branch $BAO_BRANCH commit $BAO_COMMIT"
 record run "openbao chart under test" INFO "branch $BAO_BRANCH commit $BAO_COMMIT"
+BP_COMMIT=$(git -C "$here" rev-parse HEAD 2>/dev/null || echo unknown)
+BP_DIRTY=$(git -C "$here" status --short 2>/dev/null | wc -l | tr -d ' ')
+log "rustfs-blueprint: commit $BP_COMMIT, $BP_DIRTY changed paths"
+record run "rustfs-blueprint commit under test" INFO "commit $BP_COMMIT changed_paths=$BP_DIRTY"
 BAO_CHART=$("$OPENBAO_DIR/hack/stamp.sh") || { echo "openbao stamp.sh failed"; exit 2; }
 
 # ---------------------------------------------------------------- the PACKAGED wrapper
@@ -463,6 +468,25 @@ as copier s3api get-object --bucket pam-recordings --key s/explicit /tmp/x; [ $R
 o=$(rc_root rb "s/pam-recordings" --force 2>&1 | head -3); record L "root cannot delete a non-empty locked bucket" INFO "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)"; K -n $NS exec -c rustfs rustfs-0 -- true >/dev/null 2>&1
 o=$(rc_root bucket lock info s/pam-recordings --json | tr -d ' \n'); echo "$o" | grep -q '"mode":"compliance"' && record L "the bucket default retention is COMPLIANCE, read back" PASS "$(echo "$o" | grep -o '"duration":{[^}]*}')" || record L "the bucket default retention is COMPLIANCE" FAIL "$o"
 o=$(rc_root bucket encryption info s/pam-recordings); echo "$o" | grep -q store-key && record L "the bucket default encryption is SSE-KMS with the key, read back" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)" || record L "the bucket default encryption" FAIL "$o"
+# LK: every bucket, the same checks. The generic "Governance retention denied deletion" text proves nothing about
+# the mode, so read the mode and date back from the object and then try the bypass flag.
+sec "LK: per-bucket lock (mode and date read back, governance bypass refused)"
+for b in $BUCKETS; do
+  key="lk/probe-$b"
+  o=$(rc_root cp /etc/hostname "s/$b/$key"); [ $? = 0 ] && record LK "$b: root writes a probe object" PASS ok || record LK "$b: root writes a probe object" FAIL "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-160)"
+  lv=$(rc_root ls "s/$b/$key" --versions --json | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1)
+  if [ -z "$lv" ]; then record LK "$b: version id of the probe" INSTR "no version id found"; continue; fi
+  o=$(rc_root retention info "s/$b/$key" --version-id "$lv" --json)
+  mode=$(printf '%s' "$o" | grep -io 'compliance\|governance' | head -1 | tr a-z A-Z)
+  until=$(printf '%s' "$o" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}' | head -1)
+  [ "$mode" = COMPLIANCE ] && record LK "$b: retention mode read back from the object is COMPLIANCE" PASS "$mode" || record LK "$b: retention mode read back from the object is COMPLIANCE" FAIL "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-200)"
+  d=$(python3 -I -c 'import sys,datetime as D;t=D.datetime.strptime(sys.argv[1],"%Y-%m-%dT%H:%M:%S");n=(t-D.datetime.utcnow()).total_seconds()/86400;print(round(n,1))' "$until" 2>/dev/null)
+  [ -n "$d" ] && python3 -I -c 'import sys;sys.exit(0 if 729<=float(sys.argv[1])<=731 else 1)' "$d" && record LK "$b: RetainUntilDate is about 730 days out" PASS "$until ($d d)" || record LK "$b: RetainUntilDate is about 730 days out" FAIL "until=$until days=$d"
+  o=$(rc_root rm "s/$b/$key" --version-id "$lv" --bypass); rcode=$?
+  { [ $rcode != 0 ] || echo "$o" | grep -qiE 'denied|forbid|protected|WORM|fail|retention|lock'; } && record LK "$b: delete with the governance bypass flag is refused" PASS "$(printf '%s' "$o" | tr '\n' ' ' | cut -c1-100)" || record LK "$b: delete with the governance bypass flag is refused" FAIL "$o"
+  o=$(rc_root retention info "s/$b/$key" --version-id "$lv" --json); printf '%s' "$o" | grep -qi compliance && record LK "$b: the object and its lock are still there after the bypass attempt" PASS ok || record LK "$b: the object and its lock are still there after the bypass attempt" FAIL "$(printf '%s' "$o" | cut -c1-160)"
+done
+
 # the root key is referenced only by the store pods and the bootstrap pods
 refs=$(K get pods -A -o json | jq -r '.items[] | select([.spec.containers[]?, .spec.initContainers[]?] | map(.env // [] | map(.valueFrom.secretKeyRef.name // empty)) | flatten | index("rustfs-root")) | .metadata.name' | grep -vE '^rustfs-[0-3]$|^rustfs-bootstrap-' )
 vref=$(K get pods -A -o json | jq -r '.items[] | select(.spec.volumes // [] | map(.secret.secretName // empty) | index("rustfs-root")) | .metadata.name' | grep -vE '^rustfs-bootstrap-|^rustfs-[0-3]$')
