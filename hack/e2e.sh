@@ -218,7 +218,6 @@ data:
     exporters:
       prometheus:
         endpoint: 0.0.0.0:8889
-        resource_to_telemetry_conversion: {enabled: true}
     service:
       pipelines:
         metrics: {receivers: [otlp], exporters: [prometheus]}
