@@ -1,0 +1,42 @@
+# Evaluation results (RustFS 1.1.0, four servers, one drive each)
+
+Each line says how it is known: **T** tested, **D** read in the upstream documentation, **U** unknown.
+Setup: the packaged chart on kind (four workers, required anti-affinity), one erasure set of four drives with the default parity (two data, two parity: reads need 2 drives, writes need 3), Object Lock COMPLIANCE on every bucket, encryption through an OpenBao transit key, store login by Kubernetes auth.
+Image: `rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620`.
+
+## Results
+
+| Case | Result | How |
+|---|---|---|
+| One server loses its data | Reads identical (bytes, version id, retention, legal hold). Writes continue on 3 of 4. Heals by itself in 16 s (empty volume returns) to 30-79 s (live wipe plus restart). | T (group D) |
+| Two servers gone, volumes kept | Returns by itself, no manual step: graceful delete 12 s until all Ready, forced delete 62 s. | T (earlier VM run) |
+| Two servers lose their volumes | Reads work, writes fail, pods Running. Waiting 150 s, `rc admin heal start` and a restart of all four servers did not help. Writing each empty drive's identity file (`.rustfs.sys/format.json`, copied from a survivor, only `xl.this` set to that drive's own id) and restarting those two servers recovered it in 15 s; every server then held every object. The documented route (replace the drive, mount it at the same path, automatic heal) did not recover this case. The identity-file step is **undocumented**: do not rely on it for audit data; keep a copy elsewhere. | T once; D (pages below) |
+| Rolling restart of all four servers under 4 writers (64 KB, 0.1 s pause) | Client default retries: 552 PUTs, 0 failed, 0 failed GETs, longest gap between successful PUTs 2 s, all acknowledged PUTs present, restart took 192 s. Client retries off: failures seen (15 PUT, 14 GET of about 80 requests, longest gap 13 s) but that pass failed its own controls, so it is indicative only. | T |
+| Key service sealed | Encrypted and header-less writes refused (503), nothing stored, no plaintext on any volume, reads return an error never wrong bytes, HEAD works. After unseal, writes work again within 0-9 s and reads within 0-8 s, no restart. | T (group KO) |
+| Key-service token expiry (60 s TTL, 90 s max TTL) | The store logs in again by itself, no restart. One write about 160 s after the restart, after the first tokens had expired, failed with 503; a write at 350 s succeeded. Whether the failed request triggered the new login was not determined. | T (group TTL) |
+| Full store | HTTP 503, no partial object or unfinished upload left, older objects readable, small objects still accepted, pods stay Ready. Adding space recovered it in 1 s without a restart. Object Lock prevented freeing space. | T (group CAP) |
+| Memory and CPU per server (container cgroup) | At rest (60 objects of 4 MiB): 11-15m CPU, 239-250 MiB each, sum 51m / 978 MiB. Four writers (64 KB, 0.1 s pause): 98-111m, 254-262 MiB each, sum 417m / 1027 MiB. Heal of one wiped server (22 s): peak 409m on the healing server, 170-184m on the others, 266-274 MiB on the others. | T |
+| Metrics | The store pushes OTLP only; there is no Prometheus scrape endpoint. Metric names are listed in the documentation. Behaviour (readiness falling to 0, capacity changing): the test collector was misconfigured, so nothing was measured. | D; behaviour U |
+| Licence | Apache 2.0. | D |
+
+## Upstream pages read
+
+- Drive replacement: https://docs.rustfs.com/en/troubleshooting/driver
+- Node replacement: https://docs.rustfs.com/en/troubleshooting/node
+- Healing: https://docs.rustfs.com/en/operations/high-availability/node-healing (troubleshooting section: check the logs for "disk identification, formatting, permission, or queue-admission failures")
+- Observability: https://docs.rustfs.com/en/operations/observability (OTLP push, no scrape endpoint)
+
+None of these mentions the drive identity file.
+
+## Evidence
+
+Continuous-integration runs of `.github/workflows/e2e.yaml` (groups core, D, CAP, KO, TTL):
+- run 50906429459 (commit 929f67d): core, D, CAP, KO green.
+- run 50909666212 (commit a79de5b): core, D (job 157150788353), CAP (157150787889), KO (157150787850) green.
+- run 50914058597 (commit 33155fe): core, D, CAP green; KO failed in setup (download error); TTL controls were wrong (fixed since).
+
+Runs on a disposable Linux machine, one machine each, groups run one after the other on their own kind cluster (logs `e2e-<GROUP>.log` and `stdout-<GROUP>.txt` are kept by the author):
+- first run: TTL (setup failed), DR (rolling restart controls failed; two servers gone with volumes kept; two volumes lost), RES (collector rejected the configuration).
+- final run: ROLL (commit 840f43b), TTL, LOST, RES (all from the same job tarball; group scripts under `hack/e2e/`).
+
+Known gaps: the metrics behaviour; the retries-off rolling restart; a single run per case on the VM (no repetition); one client type (aws CLI); objects up to 5 MiB and a 20 MiB multipart object only; no soak.
