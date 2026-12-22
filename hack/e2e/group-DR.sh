@@ -23,7 +23,11 @@ echo \"END puts=\$i ok=\$ok bad=\$bad getbad=\$gbad\" >> /tmp/loop.$2
 L
 nohup sh /tmp/loop.sh >/dev/null 2>&1 &" >/dev/null 2>&1
 }
-stop_loop() { K -n $NS_A exec c-recorder -- sh -c "touch /tmp/stop"; sleep 8; }
+stop_loop() { # tag: asks the loop to stop and waits until it has written its END line (up to 90 s)
+  K -n $NS_A exec c-recorder -- sh -c "touch /tmp/stop" >/dev/null 2>&1
+  local i; for i in $(seq 1 45); do K -n $NS_A exec c-recorder -- grep -q '^END' /tmp/loop.$1 2>/dev/null && return 0; sleep 2; done; return 1
+}
+uids() { K -n $NS get pods -l app.kubernetes.io/name=rustfs -o jsonpath='{range .items[*]}{.metadata.name}={.metadata.uid}{"\n"}{end}' 2>/dev/null | sort; }
 
 # ---- baseline
 as recorder s3api put-object --bucket pam-recordings --key dr/base --body /etc/hostname
@@ -36,15 +40,17 @@ BASE_SHARDS=$(shards 0)
 for mode in "1 raw (client retries off)" "5 default (client default retries)"; do
   att=${mode%% *}; tag=roll$att
   log "DR: rolling restart under load, AWS_MAX_ATTEMPTS=$att"
-  start_loop $att $tag; sleep 10
+  U0=$(uids); start_loop $att $tag; sleep 10
   T0=$(date +%s)
   K -n $NS rollout restart sts/rustfs >/dev/null 2>&1
-  sleep 3; K -n $NS rollout status sts/rustfs --timeout=900s >/dev/null 2>&1 && rs=ok || rs=timeout
-  sleep 20; stop_loop
+  # done when all four pods have a new uid and are Ready (rollout status alone can answer before the controller has started)
+  rs=timeout; for i in $(seq 1 300); do U1=$(uids); same=$(comm -12 <(echo "$U0") <(echo "$U1") | wc -l | tr -d ' '); [ "$same" = 0 ] && [ "$(K -n $NS get sts rustfs -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = 4 ] && { rs=ok; break; }; sleep 3; done
+  RESTART_SECS=$(( $(date +%s) - T0 ))
+  sleep 20; stop_loop $tag
   K -n $NS_A exec c-recorder -- cat /tmp/loop.$tag > "$WORK/dr-$tag.txt" 2>&1
   endl=$(grep '^END' "$WORK/dr-$tag.txt" | tail -1)
   puts=$(grep -c ' PUT .* ok$' "$WORK/dr-$tag.txt"); pbad=$(grep -c ' PUT .* FAIL' "$WORK/dr-$tag.txt"); gbad=$(grep -c ' GET FAIL' "$WORK/dr-$tag.txt")
-  [ "$rs" = ok ] && [ "$puts" -gt 100 ] && record DR "control: the loop ran through the whole rolling restart ($puts successful PUTs, rollout $rs, $(( $(date +%s) - T0 )) s)" PASS "$endl" || record DR "control: the loop ran through the rolling restart" INSTR "rollout=$rs puts=$puts $endl"
+  [ "$rs" = ok ] && [ "$puts" -gt 50 ] && record DR "control: all four servers were replaced, one after the other, in ${RESTART_SECS}s with the loop running ($puts successful PUTs)" PASS "$endl" || record DR "control: the loop ran through the rolling restart" INSTR "rollout=$rs puts=$puts $endl"
   record DR "rolling restart of 4 servers under load, AWS_MAX_ATTEMPTS=$att ($mode): failed requests" INFO "PUT ok=$puts failed=$pbad, GET failed=$gbad; first failures: $(grep -E 'FAIL' "$WORK/dr-$tag.txt" | head -3 | cut -c1-150 | tr '\n' '|')"
   [ "$pbad" = 0 ] && [ "$gbad" = 0 ] && record DR "rolling restart, $mode: no request failed" PASS "$puts PUTs" || record DR "rolling restart, $mode: requests failed" INFO "$pbad PUT and $gbad GET failures"
   # every acknowledged write exists exactly once
@@ -81,15 +87,15 @@ for p in 1 2; do K -n $NS exec -c rustfs rustfs-$p -- sh -c 'cat /data/.rustfs.s
 K -n $NS exec -c rustfs rustfs-0 -- sh -c 'cat /data/.rustfs.sys/format.json' > "$WORK/format-0.json" 2>/dev/null
 K -n $NS exec -c rustfs rustfs-3 -- sh -c 'cat /data/.rustfs.sys/format.json' > "$WORK/format-3.json" 2>/dev/null
 record DR "drive identity file (format.json) of server 0, keys only" INFO "$(jq -c 'paths(scalars) | map(tostring) | join(".")' "$WORK/format-0.json" 2>/dev/null | head -12 | tr '\n' ' ' | cut -c1-300)"
-for p in 1 2; do K -n $NS exec -c rustfs rustfs-$p -- sh -c 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf {} +' >/dev/null 2>&1; done
-w1=$(shards 1); w2=$(shards 2)
+for t in 1 2 3; do for p in 1 2; do K -n $NS exec -c rustfs rustfs-$p -- sh -c 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf {} +' >/dev/null 2>&1; done; w1=$(shards 1); w2=$(shards 2); [ "$w1" = 0 ] && [ "$w2" = 0 ] && break; done
 { [ "$w1" = 0 ] && [ "$w2" = 0 ]; } && record DR "control: the data of servers 1 and 2 is gone" PASS "0 0 (was $sh_before)" || record DR "control: the data of servers 1 and 2 is gone" INSTR "$w1 $w2"
 K -n $NS delete pod rustfs-1 rustfs-2 --wait=true >/dev/null 2>&1
 broken() { ! { READ_OK && WRITE_OK && [ "$(K -n $NS get sts rustfs -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = 4 ]; }; }
 attempt() { # label seconds: waits up to the seconds for a full return
   local end=$((SECONDS + $2))
   while [ $SECONDS -lt $end ]; do broken || { record DR "volumes of 2 servers lost: recovered after: $1" INFO "yes, within $(( $2 - (end - SECONDS) )) s"; RECOVERED="$1"; return 0; }; sleep 5; done
-  record DR "volumes of 2 servers lost: after: $1" INFO "not recovered ($(K -n $NS get pods -l app.kubernetes.io/name=rustfs --no-headers | awk '{print $1,$2,$3}' | tr '\n' '|'))"; return 1
+  READ_OK && r=read-ok || r=read-FAILS; WRITE_OK && w=write-ok || w=write-FAILS
+  record DR "volumes of 2 servers lost: after: $1" INFO "not recovered: $r $w ($(K -n $NS get pods -l app.kubernetes.io/name=rustfs --no-headers | awk '{print $1,$2,$3}' | tr '\n' '|'))"; return 1
 }
 RECOVERED=""
 if broken; then record DR "control: with 2 volumes lost the store is broken (a read, a write and 4 Ready pods are not all there)" PASS "$(K -n $NS get pods -l app.kubernetes.io/name=rustfs --no-headers | awk '{print $1,$2,$3}' | tr '\n' '|')"

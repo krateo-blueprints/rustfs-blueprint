@@ -29,6 +29,12 @@ stat() { scrape | grep -E "^$1(\{| )" | awk '{print $NF}' | sort -n | tr '\n' ' 
 # ---- the metrics exist
 n=0; for i in $(seq 1 40); do n=$(scrape | grep -c '^rustfs_'); [ "$n" -gt 0 ] && break; sleep 5; done
 [ "$n" -gt 0 ] && record RES "control: the collector exposes rustfs_* series pushed by the store" PASS "$n series lines after $((i*5)) s" || record RES "control: the collector exposes rustfs_* series pushed by the store" INSTR "no rustfs_ series within 200 s (endpoint, network policy or export settings?)"
+if [ "$n" = 0 ]; then
+  record RES "diagnostics: collector log" INFO "$(K -n otel logs deploy/otel-collector --tail=15 2>&1 | tr '\n' '|' | cut -c1-900)"
+  record RES "diagnostics: store pod env" INFO "$(K -n $NS exec -c rustfs rustfs-0 -- env 2>/dev/null | grep -E '^RUSTFS_OBS' | tr '\n' ' ')"
+  record RES "diagnostics: store pod to collector port 4318" INFO "$(K -n $NS exec -c rustfs rustfs-0 -- bash -c 'exec 3<>/dev/tcp/otel-collector.otel.svc/4318 && echo open' 2>&1 | tail -1 | cut -c1-200)"
+  record RES "diagnostics: scrape pod to collector 8889" INFO "$(K -n otel exec scrape -- wget -qO- -T 5 http://otel-collector.otel.svc:8889/metrics 2>&1 | head -3 | tr '\n' '|' | cut -c1-300)"
+fi
 record RES "metric names the store exported" INFO "$(scrape | grep -E '^rustfs_' | sed 's/[{ ].*//' | sort -u | head -60 | tr '\n' ' ')"
 record RES "readiness metric, all servers up" INFO "$(stat rustfs_runtime_readiness_ready)"
 record RES "capacity metric, before writes" INFO "$(stat rustfs_capacity_current_bytes)"
@@ -88,4 +94,4 @@ for i in $(seq 1 60); do [ "$(K -n $NS get sts rustfs -o jsonpath='{.status.read
 sleep 40
 r=$(stat rustfs_runtime_readiness_ready)
 record RES "readiness metric after the servers are back" INFO "ready: $r"
-case " $r" in *" 0 "*) record RES "the readiness metric returns to 1 everywhere" FAIL "$r";; *) record RES "the readiness metric returns to 1 everywhere" PASS "$r";; esac
+case " $r" in "  "|" ") record RES "the readiness metric returns to 1 everywhere" INSTR "no series to read";; *" 0 "*) record RES "the readiness metric returns to 1 everywhere" FAIL "$r";; *) record RES "the readiness metric returns to 1 everywhere" PASS "$r";; esac
