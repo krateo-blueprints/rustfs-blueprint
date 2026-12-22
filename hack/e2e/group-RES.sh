@@ -10,7 +10,7 @@ shards() { K -n $NS exec -c rustfs rustfs-$1 -- sh -c 'find /data/pam-recordings
 cg() { K -n $NS exec -c rustfs rustfs-$1 -- sh -c 'if [ -f /sys/fs/cgroup/cpu.stat ]; then u=$(sed -n "s/^usage_usec //p" /sys/fs/cgroup/cpu.stat); m=$(cat /sys/fs/cgroup/memory.current); p=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo 0); else u=$(( $(cat /sys/fs/cgroup/cpuacct/cpuacct.usage) / 1000 )); m=$(cat /sys/fs/cgroup/memory/memory.usage_in_bytes); p=$(cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null || echo 0); fi; echo $u $m $p' 2>/dev/null | tr -d '\r'; }
 # sample SECONDS LABEL: CPU in millicores over the window and memory at the end, per pod, as INFO; sets MAXCPU and MAXMEM (MiB)
 sample() {
-  local w=$1 label=$2 p a b i line; MAXCPU=0; MAXMEM=0; line=""
+  local w=$1 label=$2 p a b i line; MAXCPU=0; MAXMEM=0; SUMCPU=0; SUMMEM=0; line=""
   for p in 0 1 2 3; do eval "A$p=\$(cg $p)"; done; sleep "$w"
   for p in 0 1 2 3; do
     eval "a=\$A$p"; b=$(cg $p)
@@ -18,9 +18,9 @@ sample() {
     set -- $a; au=$1; set -- $b; bu=$1; bm=$2; bp=$3
     mc=$(awk -v a="$au" -v b="$bu" -v w="$w" 'BEGIN{printf "%d", (b-a)/(w*1000)}'); mm=$(awk -v m="$bm" 'BEGIN{printf "%d", m/1048576}'); pk=$(awk -v m="$bp" 'BEGIN{printf "%d", m/1048576}')
     line="$line rustfs-$p=${mc}m/${mm}MiB(peak ${pk})"
-    [ "$mc" -gt "$MAXCPU" ] && MAXCPU=$mc; [ "$mm" -gt "$MAXMEM" ] && MAXMEM=$mm
+    SUMCPU=$((SUMCPU + mc)); SUMMEM=$((SUMMEM + mm)); [ "$mc" -gt "$MAXCPU" ] && MAXCPU=$mc; [ "$mm" -gt "$MAXMEM" ] && MAXMEM=$mm
   done
-  record RES "per pod, $label (${w}s window): CPU millicores / memory (container cgroup)" INFO "$line"
+  record RES "per pod, $label (${w}s window): CPU millicores / memory (container cgroup)" INFO "$line | sum of the 4 servers: ${SUMCPU}m / ${SUMMEM}MiB"
 }
 scrape() { K -n otel exec scrape -- wget -qO- -T 10 http://otel-collector.otel.svc:8889/metrics 2>/dev/null; }
 metric() { scrape | grep -E "^$1(\{| )" | sed 's/^\(.\{0,170\}\).*/\1/'; }
@@ -45,18 +45,18 @@ log "RES: preload"
 K -n $NS_A exec c-recorder -- sh -c 'i=0; while [ $i -lt 60 ]; do aws s3api put-object --bucket pam-recordings --key res/pre/$i --body /tmp/blob >/dev/null 2>&1 || echo FAIL $i; i=$((i+1)); done' | head -3
 sleep 45
 sample 60 "at rest, 4 servers, 60 objects of 4 MiB stored"
-rest_cpu=$MAXCPU; rest_mem=$MAXMEM
+rest_cpu=$MAXCPU; rest_mem=$MAXMEM; rest_sumcpu=$SUMCPU; rest_summem=$SUMMEM
 CAP0=$(stat rustfs_capacity_current_bytes)
-K -n $NS_A exec c-recorder -- sh -c 'rm -f /tmp/stop; cat > /tmp/w.sh <<"L"
+K -n $NS_A exec c-recorder -- sh -c 'rm -f /tmp/stop /tmp/w.out.*; head -c 65536 /dev/urandom > /tmp/blob64; for w in 1 2 3 4; do cat > /tmp/w.$w.sh <<"L"
 i=0; bad=0
-while [ ! -f /tmp/stop ]; do i=$((i+1)); aws s3api put-object --bucket pam-recordings --key res/w/$i --body /tmp/blob >/dev/null 2>&1 || bad=$((bad+1)); done
-echo "puts=$i failed=$bad" > /tmp/w.out
+while [ ! -f /tmp/stop ]; do i=$((i+1)); aws s3api put-object --bucket pam-recordings --key res/w/W-$i --body /tmp/blob64 >/dev/null 2>&1 || bad=$((bad+1)); sleep 0.1; done
+echo "puts=$i failed=$bad" > /tmp/w.out.W
 L
-nohup sh /tmp/w.sh >/dev/null 2>&1 &' >/dev/null 2>&1
-sleep 5; sample 60 "during continuous writes of 4 MiB objects (one client)"
-wr_cpu=$MAXCPU; wr_mem=$MAXMEM
+sed -i "s/W-/w$w-/; s/w.out.W/w.out.$w/" /tmp/w.$w.sh; nohup sh /tmp/w.$w.sh >/dev/null 2>&1 & done' >/dev/null 2>&1
+sleep 5; sample 60 "during continuous writes (4 writers, 64 KB objects, 0.1 s pause)"
+wr_cpu=$MAXCPU; wr_mem=$MAXMEM; wr_sumcpu=$SUMCPU; wr_summem=$SUMMEM
 K -n $NS_A exec c-recorder -- sh -c 'touch /tmp/stop'; sleep 12
-record RES "writes in that window" INFO "$(K -n $NS_A exec c-recorder -- cat /tmp/w.out 2>&1)"
+record RES "writes in that window, per writer" INFO "$(K -n $NS_A exec c-recorder -- sh -c "cat /tmp/w.out.[1-4]" 2>&1 | tr '\n' '|')"
 sleep 40
 CAP1=$(stat rustfs_capacity_current_bytes)
 record RES "capacity metric after the writes" INFO "before: $CAP0 after: $CAP1"
@@ -74,6 +74,7 @@ while [ $((SECONDS - T0)) -lt 420 ]; do
   if [ -n "$ref" ] && [ "$ref" -gt 0 ] && [ "$n2" = "$ref" ]; then healed=$((SECONDS - T0)); break; fi
 done
 record RES "heal of server 2: seconds until it holds every object file again (-1 = not within 420 s)" INFO "$healed"
+record RES "sum for the whole installation: at rest ${rest_sumcpu}m / ${rest_summem}MiB; writing ${wr_sumcpu}m / ${wr_summem}MiB" INFO "sum of the 4 servers, from the windows above"
 record RES "heal: highest CPU of any server (millicores) and highest memory (MiB) over the windows" INFO "cpu ${peakcpu}m mem ${hm}MiB (at rest: cpu ${rest_cpu}m mem ${rest_mem}MiB; writing: cpu ${wr_cpu}m mem ${wr_mem}MiB)"
 [ "$healed" -ge 0 ] && record RES "the set healed server 2 by itself while measured" PASS "${healed}s" || record RES "the set healed server 2 by itself while measured" FAIL "not within 420 s"
 sleep 40

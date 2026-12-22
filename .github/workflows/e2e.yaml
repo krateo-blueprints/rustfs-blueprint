@@ -61,7 +61,8 @@ jobs:
           - {name: CAP, only: CAP, tmpfs: "160", groups: "run K OB CAP"}
           - {name: KO, only: KO, tmpfs: "", groups: "run K OB KO"}
           - {name: TTL, only: TTL, tmpfs: "", groups: "run K OB TTL"}
-          - {name: DR, only: DR, tmpfs: "", groups: "run K OB DR"}
+          - {name: ROLL, only: ROLL, tmpfs: "", groups: "run K OB ROLL"}
+          - {name: LOST, only: LOST, tmpfs: "", groups: "run K OB LOST"}
           - {name: RES, only: RES, tmpfs: "", otel: "1", groups: "run K OB RES"}
     steps:
       - name: Checkout

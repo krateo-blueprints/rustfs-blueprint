@@ -427,7 +427,7 @@ obj_versions() {
 # E2E_ONLY=D|CAP|KO|TTL runs ONE of the separate groups on its own cluster and install (they are destructive: a server loses its
 # data, the store is filled, the key service is sealed) instead of the core groups below; CI runs each as its own job.
 if [ -n "${E2E_ONLY:-}" ]; then
-  case "$E2E_ONLY" in D|CAP|KO|TTL|DR|RES) ;; *) fatal run select "E2E_ONLY must be D, CAP, KO, TTL, DR or RES";; esac
+  case "$E2E_ONLY" in D|CAP|KO|TTL|ROLL|LOST|RES) ;; *) fatal run select "E2E_ONLY must be D, CAP, KO, TTL, ROLL, LOST or RES";; esac
   [ -f "$here/hack/e2e/group-$E2E_ONLY.sh" ] || fatal run select "E2E_ONLY=$E2E_ONLY is not a group (hack/e2e/group-<name>.sh)"
   sec "only group $E2E_ONLY"
   # shellcheck source=/dev/null
