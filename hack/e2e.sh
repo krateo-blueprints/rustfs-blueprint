@@ -198,6 +198,68 @@ record OB "OpenBao unsealed, reconciled, CA published to the consumer namespace"
 log "consumer policy: $(bao_a policy read consumer-rustfs 2>&1 | tr '\n' ' ' | cut -c1-900)"
 
 # ---------------------------------------------------------------- install the wrapper
+# E2E_OTEL=1: an OpenTelemetry Collector receives the store's OTLP metrics and re-exposes them for scraping (the store has no
+# /metrics endpoint). The store's NetworkPolicy gets one more egress port for it. Used by the RES group.
+OTEL_ENV=""; OTEL_PORT=""
+if [ -n "${E2E_OTEL:-}" ]; then
+  OTEL_IMAGE=otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
+  K create ns otel >/dev/null
+  K apply -n otel -f - >>"$LOG" 2>&1 <<Y
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: otel-collector}
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc: {endpoint: 0.0.0.0:4317}
+          http: {endpoint: 0.0.0.0:4318}
+    exporters:
+      prometheus:
+        endpoint: 0.0.0.0:8889
+        resource_to_telemetry_conversion: {enabled: true}
+    service:
+      pipelines:
+        metrics: {receivers: [otlp], exporters: [prometheus]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: otel-collector}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: otel-collector}}
+  template:
+    metadata: {labels: {app: otel-collector}}
+    spec:
+      containers:
+        - name: collector
+          image: $OTEL_IMAGE
+          args: [--config=/conf/config.yaml]
+          volumeMounts: [{name: conf, mountPath: /conf}]
+      volumes: [{name: conf, configMap: {name: otel-collector}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: otel-collector}
+spec:
+  selector: {app: otel-collector}
+  ports: [{name: http, port: 4318}, {name: prom, port: 8889}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: scrape}
+spec:
+  containers: [{name: b, image: $BUSYBOX_IMAGE, command: [sleep, "86400"]}]
+Y
+  K -n otel rollout status deploy/otel-collector --timeout=240s >>"$LOG" 2>&1 || fatal run otel "the collector did not start"
+  K -n otel wait --for=condition=Ready pod/scrape --timeout=120s >>"$LOG" 2>&1 || fatal run otel "the scrape pod did not start"
+  OTEL_ENV='    - {name: RUSTFS_OBS_ENDPOINT, value: "http://otel-collector.otel.svc:4318"}
+    - {name: RUSTFS_OBS_TRACES_EXPORT_ENABLED, value: "false"}
+    - {name: RUSTFS_OBS_LOGS_EXPORT_ENABLED, value: "false"}'
+  OTEL_PORT=", 4318"
+  record run "an OpenTelemetry Collector receives the store's metrics" INFO "$OTEL_IMAGE"
+fi
 sec "K: install the packaged wrapper"
 cat > "$WORK/values-rustfs.yaml" <<Y
 rustfs:
@@ -210,6 +272,7 @@ rustfs:
   extraEnv:
     - {name: RUSTFS_KMS_VAULT_KUBERNETES_ROLE, value: consumer-rustfs}
     - {name: RUSTFS_KMS_VAULT_CA_CERT, value: /etc/openbao-ca/ca.crt}
+$OTEL_ENV
   storageclass: {dataStorageSize: 1Gi}
   resources: {requests: {cpu: 50m, memory: 128Mi}}
 storageClass:
@@ -293,7 +356,7 @@ bootstrap:
 networkPolicy:
   egress:
     dns: [{cidr: 10.244.0.0/16}]
-    openbao: [{cidr: 10.244.0.0/16, ports: [8200]}]
+    openbao: [{cidr: 10.244.0.0/16, ports: [8200$OTEL_PORT]}]
 Y
 install_rustfs() { helm install rustfs "$PKG" -n $NS -f "$WORK/values-rustfs.yaml" "$@"; }
 install_rustfs --wait --timeout 12m >>"$LOG" 2>&1; rc=$?
@@ -364,7 +427,7 @@ obj_versions() {
 # E2E_ONLY=D|CAP|KO|TTL runs ONE of the separate groups on its own cluster and install (they are destructive: a server loses its
 # data, the store is filled, the key service is sealed) instead of the core groups below; CI runs each as its own job.
 if [ -n "${E2E_ONLY:-}" ]; then
-  case "$E2E_ONLY" in D|CAP|KO|TTL) ;; *) fatal run select "E2E_ONLY must be D, CAP, KO or TTL";; esac
+  case "$E2E_ONLY" in D|CAP|KO|TTL|DR|RES) ;; *) fatal run select "E2E_ONLY must be D, CAP, KO, TTL, DR or RES";; esac
   [ -f "$here/hack/e2e/group-$E2E_ONLY.sh" ] || fatal run select "E2E_ONLY=$E2E_ONLY is not a group (hack/e2e/group-<name>.sh)"
   sec "only group $E2E_ONLY"
   # shellcheck source=/dev/null

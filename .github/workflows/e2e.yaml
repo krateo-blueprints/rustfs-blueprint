@@ -61,6 +61,8 @@ jobs:
           - {name: CAP, only: CAP, tmpfs: "160", groups: "run K OB CAP"}
           - {name: KO, only: KO, tmpfs: "", groups: "run K OB KO"}
           - {name: TTL, only: TTL, tmpfs: "", groups: "run K OB TTL"}
+          - {name: DR, only: DR, tmpfs: "", groups: "run K OB DR"}
+          - {name: RES, only: RES, tmpfs: "", otel: "1", groups: "run K OB RES"}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -71,11 +73,11 @@ jobs:
         run: |
           set -eu
           d=$RUNNER_TEMP/bin; mkdir -p "$d"
-          curl -fsSL -o "$d/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$d/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
           echo "${KIND_SHA256}  $d/kind" | sha256sum -c -
-          curl -fsSL -o "$d/kubectl" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$d/kubectl" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
           echo "${KUBECTL_SHA256}  $d/kubectl" | sha256sum -c -
-          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
           echo "${HELM_SHA256}  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
           mv "$RUNNER_TEMP/linux-amd64/helm" "$d/helm"
@@ -99,6 +101,7 @@ jobs:
           E2E_LOG: ${{ runner.temp }}/e2e.log
           E2E_ONLY: ${{ matrix.only }}
           E2E_NODE_TMPFS_MB: ${{ matrix.tmpfs }}
+          E2E_OTEL: ${{ matrix.otel }}
         run: bash hack/e2e.sh
 
       - name: Every expected group reports PASS in the summary

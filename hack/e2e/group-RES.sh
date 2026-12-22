@@ -1,0 +1,91 @@
+# RES: resources per pod and the exported metrics. Sourced by hack/e2e.sh when E2E_ONLY=RES with E2E_OTEL=1 (own cluster and install).
+#   1 memory and CPU of each of the four servers (the container's cgroup counters, read inside the pod) at rest, during writes and
+#     during a heal after one server lost its data
+#   2 the readiness and capacity metrics the store pushes to a small OpenTelemetry Collector: do they exist, and do they change when
+#     data is written and when the set loses quorum
+sec "RES: memory, CPU and metrics"
+[ -n "${E2E_OTEL:-}" ] || fatal RES "setup" "E2E_OTEL=1 is required (the collector)"
+shards() { K -n $NS exec -c rustfs rustfs-$1 -- sh -c 'find /data/pam-recordings /data/audit-export -name xl.meta 2>/dev/null | wc -l' 2>/dev/null | tr -d ' \r\n'; }
+# one reading per pod: "usec bytes peak" from the container's cgroup (v2, else v1)
+cg() { K -n $NS exec -c rustfs rustfs-$1 -- sh -c 'if [ -f /sys/fs/cgroup/cpu.stat ]; then u=$(sed -n "s/^usage_usec //p" /sys/fs/cgroup/cpu.stat); m=$(cat /sys/fs/cgroup/memory.current); p=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo 0); else u=$(( $(cat /sys/fs/cgroup/cpuacct/cpuacct.usage) / 1000 )); m=$(cat /sys/fs/cgroup/memory/memory.usage_in_bytes); p=$(cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null || echo 0); fi; echo $u $m $p' 2>/dev/null | tr -d '\r'; }
+# sample SECONDS LABEL: CPU in millicores over the window and memory at the end, per pod, as INFO; sets MAXCPU and MAXMEM (MiB)
+sample() {
+  local w=$1 label=$2 p a b i line; MAXCPU=0; MAXMEM=0; line=""
+  for p in 0 1 2 3; do eval "A$p=\$(cg $p)"; done; sleep "$w"
+  for p in 0 1 2 3; do
+    eval "a=\$A$p"; b=$(cg $p)
+    [ -n "$a" ] && [ -n "$b" ] || { line="$line rustfs-$p=unreadable"; continue; }
+    set -- $a; au=$1; set -- $b; bu=$1; bm=$2; bp=$3
+    mc=$(awk -v a="$au" -v b="$bu" -v w="$w" 'BEGIN{printf "%d", (b-a)/(w*1000)}'); mm=$(awk -v m="$bm" 'BEGIN{printf "%d", m/1048576}'); pk=$(awk -v m="$bp" 'BEGIN{printf "%d", m/1048576}')
+    line="$line rustfs-$p=${mc}m/${mm}MiB(peak ${pk})"
+    [ "$mc" -gt "$MAXCPU" ] && MAXCPU=$mc; [ "$mm" -gt "$MAXMEM" ] && MAXMEM=$mm
+  done
+  record RES "per pod, $label (${w}s window): CPU millicores / memory (container cgroup)" INFO "$line"
+}
+scrape() { K -n otel exec scrape -- wget -qO- -T 10 http://otel-collector.otel.svc:8889/metrics 2>/dev/null; }
+metric() { scrape | grep -E "^$1(\{| )" | sed 's/^\(.\{0,170\}\).*/\1/'; }
+stat() { scrape | grep -E "^$1(\{| )" | awk '{print $NF}' | sort -n | tr '\n' ' '; }
+
+# ---- the metrics exist
+n=0; for i in $(seq 1 40); do n=$(scrape | grep -c '^rustfs_'); [ "$n" -gt 0 ] && break; sleep 5; done
+[ "$n" -gt 0 ] && record RES "control: the collector exposes rustfs_* series pushed by the store" PASS "$n series lines after $((i*5)) s" || record RES "control: the collector exposes rustfs_* series pushed by the store" INSTR "no rustfs_ series within 200 s (endpoint, network policy or export settings?)"
+record RES "metric names the store exported" INFO "$(scrape | grep -E '^rustfs_' | sed 's/[{ ].*//' | sort -u | head -60 | tr '\n' ' ')"
+record RES "readiness metric, all servers up" INFO "$(stat rustfs_runtime_readiness_ready)"
+record RES "capacity metric, before writes" INFO "$(stat rustfs_capacity_current_bytes)"
+
+# ---- 1 at rest, then during writes
+K -n $NS_A exec c-recorder -- sh -c 'head -c 4194304 /dev/urandom > /tmp/blob' >/dev/null 2>&1
+log "RES: preload"
+K -n $NS_A exec c-recorder -- sh -c 'i=0; while [ $i -lt 60 ]; do aws s3api put-object --bucket pam-recordings --key res/pre/$i --body /tmp/blob >/dev/null 2>&1 || echo FAIL $i; i=$((i+1)); done' | head -3
+sleep 45
+sample 60 "at rest, 4 servers, 60 objects of 4 MiB stored"
+rest_cpu=$MAXCPU; rest_mem=$MAXMEM
+CAP0=$(stat rustfs_capacity_current_bytes)
+K -n $NS_A exec c-recorder -- sh -c 'rm -f /tmp/stop; cat > /tmp/w.sh <<"L"
+i=0; bad=0
+while [ ! -f /tmp/stop ]; do i=$((i+1)); aws s3api put-object --bucket pam-recordings --key res/w/$i --body /tmp/blob >/dev/null 2>&1 || bad=$((bad+1)); done
+echo "puts=$i failed=$bad" > /tmp/w.out
+L
+nohup sh /tmp/w.sh >/dev/null 2>&1 &' >/dev/null 2>&1
+sleep 5; sample 60 "during continuous writes of 4 MiB objects (one client)"
+wr_cpu=$MAXCPU; wr_mem=$MAXMEM
+K -n $NS_A exec c-recorder -- sh -c 'touch /tmp/stop'; sleep 12
+record RES "writes in that window" INFO "$(K -n $NS_A exec c-recorder -- cat /tmp/w.out 2>&1)"
+sleep 40
+CAP1=$(stat rustfs_capacity_current_bytes)
+record RES "capacity metric after the writes" INFO "before: $CAP0 after: $CAP1"
+[ -n "$CAP0" ] && [ -n "$CAP1" ] && [ "$CAP0" != "$CAP1" ] && record RES "the capacity metric changes when data is written" PASS "before $CAP0 -> after $CAP1" || record RES "the capacity metric changes when data is written" FAIL "before '$CAP0' after '$CAP1' (the export interval may be longer than the 40 s wait)"
+
+# ---- heal: one server loses its data
+log "RES: server 2 loses its data"
+K -n $NS exec -c rustfs rustfs-2 -- sh -c 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf {} +' >/dev/null 2>&1
+w2=$(shards 2); [ "$w2" = 0 ] && record RES "control: the data of server 2 is gone" PASS "0 object files" || record RES "control: the data of server 2 is gone" INSTR "$w2 object files left"
+T0=$SECONDS; K -n $NS delete pod rustfs-2 --wait=false >/dev/null 2>&1
+hp=0; hm=0; healed=-1; peakcpu=0
+while [ $((SECONDS - T0)) -lt 420 ]; do
+  sample 10 "during the heal, t=$((SECONDS - T0)) s"; [ "$MAXCPU" -gt "$peakcpu" ] && peakcpu=$MAXCPU; [ "$MAXMEM" -gt "$hm" ] && hm=$MAXMEM
+  ref=$(shards 0); n2=$(shards 2)
+  if [ -n "$ref" ] && [ "$ref" -gt 0 ] && [ "$n2" = "$ref" ]; then healed=$((SECONDS - T0)); break; fi
+done
+record RES "heal of server 2: seconds until it holds every object file again (-1 = not within 420 s)" INFO "$healed"
+record RES "heal: highest CPU of any server (millicores) and highest memory (MiB) over the windows" INFO "cpu ${peakcpu}m mem ${hm}MiB (at rest: cpu ${rest_cpu}m mem ${rest_mem}MiB; writing: cpu ${wr_cpu}m mem ${wr_mem}MiB)"
+[ "$healed" -ge 0 ] && record RES "the set healed server 2 by itself while measured" PASS "${healed}s" || record RES "the set healed server 2 by itself while measured" FAIL "not within 420 s"
+sleep 40
+
+# ---- the readiness metric when quorum is lost
+log "RES: servers 1 and 2 deleted together, readiness metric from the survivors"
+K -n $NS delete pod rustfs-1 rustfs-2 --force --grace-period=0 --wait=false >/dev/null 2>&1
+saw0=""; T1=$SECONDS
+while [ $((SECONDS - T1)) -lt 120 ]; do
+  r=$(stat rustfs_runtime_readiness_ready); d=$(stat rustfs_runtime_readiness_degraded_total)
+  record RES "readiness while two servers are gone, t=$((SECONDS - T1)) s" INFO "ready: $r degraded_total: $d"
+  case " $r" in *" 0 "*) saw0=$((SECONDS - T1)); break;; esac
+  sleep 10
+done
+[ -n "$saw0" ] && record RES "the readiness metric falls to 0 when quorum is lost" PASS "after ${saw0}s: $(metric rustfs_runtime_readiness_ready | tr '\n' '|')" || record RES "the readiness metric falls to 0 when quorum is lost" FAIL "never 0 in 120 s; last: $(metric rustfs_runtime_readiness_ready | tr '\n' '|')"
+record RES "degraded reasons exported" INFO "$(metric rustfs_runtime_readiness_degraded_total | tr '\n' '|')"
+for i in $(seq 1 60); do [ "$(K -n $NS get sts rustfs -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = 4 ] && break; sleep 5; done
+sleep 40
+r=$(stat rustfs_runtime_readiness_ready)
+record RES "readiness metric after the servers are back" INFO "ready: $r"
+case " $r" in *" 0 "*) record RES "the readiness metric returns to 1 everywhere" FAIL "$r";; *) record RES "the readiness metric returns to 1 everywhere" PASS "$r";; esac
