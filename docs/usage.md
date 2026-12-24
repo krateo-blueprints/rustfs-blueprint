@@ -17,7 +17,7 @@ timestamp: 2026-12-20T00:00:00+00:00
 1. At least four schedulable nodes. The upstream pod anti-affinity is `required` on `kubernetes.io/hostname`.
 2. The platform OpenBao (`krateo-platformops/openbao`), unsealed and reconciled, with:
    - a consumer bound to ServiceAccount `rustfs` in the release namespace; its role name is `consumer-<name>` and is the
-     value of `RUSTFS_KMS_VAULT_KUBERNETES_ROLE` in `rustfs.extraEnv`;
+     value of `RUSTFS_KMS_VAULT_KUBERNETES_ROLE` in `rustfs.extraEnv` (keep `RUSTFS_KMS_TIMEOUT_SECS: "5"` in that list);
    - a Transit key (the SSE-KMS key, `rustfs.config.rustfs.kms.vault.default_key`) and the key RustFS probes
      (`rustfs-internal-kms-probe`), both `aes256-gcm96`;
    - `list` on `transit/keys` and the KV2 metadata record paths (`secret/data|metadata/rustfs/kms/transit-metadata/<key>`),

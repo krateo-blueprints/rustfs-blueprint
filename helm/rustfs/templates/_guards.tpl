@@ -19,8 +19,10 @@ template that matters, so a render that would deploy something unsafe fails inst
 {{- if not (hasPrefix "https://" (default "" $k.vault.vault_address)) -}}{{- fail "rustfs.config.rustfs.kms.vault.vault_address must be an https:// OpenBao address" -}}{{- end -}}
 {{- if not $k.vault.default_key -}}{{- fail "rustfs.config.rustfs.kms.vault.default_key must name the Transit key" -}}{{- end -}}
 {{- $role := "" -}}
-{{- range $r.extraEnv -}}{{- if eq .name "RUSTFS_KMS_VAULT_KUBERNETES_ROLE" -}}{{- $role = default "" .value -}}{{- end -}}{{- if eq .name "RUSTFS_S3_STACK" -}}{{- fail "RUSTFS_S3_STACK must not be set (not even empty): RustFS 1.1.0 refuses to start with it" -}}{{- end -}}{{- if eq .name "RUSTFS_KMS_VAULT_TOKEN" -}}{{- fail "RUSTFS_KMS_VAULT_TOKEN in extraEnv is refused" -}}{{- end -}}{{- end -}}
+{{- $timeout := "" -}}
+{{- range $r.extraEnv -}}{{- if eq .name "RUSTFS_KMS_TIMEOUT_SECS" -}}{{- $timeout = toString (default "" .value) -}}{{- end -}}{{- if eq .name "RUSTFS_KMS_VAULT_KUBERNETES_ROLE" -}}{{- $role = default "" .value -}}{{- end -}}{{- if eq .name "RUSTFS_S3_STACK" -}}{{- fail "RUSTFS_S3_STACK must not be set (not even empty): RustFS 1.1.0 refuses to start with it" -}}{{- end -}}{{- if eq .name "RUSTFS_KMS_VAULT_TOKEN" -}}{{- fail "RUSTFS_KMS_VAULT_TOKEN in extraEnv is refused" -}}{{- end -}}{{- end -}}
 {{- if not $role -}}{{- fail "rustfs.extraEnv must set RUSTFS_KMS_VAULT_KUBERNETES_ROLE to the OpenBao consumer role" -}}{{- end -}}
+{{- if not (regexMatch "^([1-9]|[12][0-9]|30)$" $timeout) -}}{{- fail "rustfs.extraEnv must set RUSTFS_KMS_TIMEOUT_SECS to 1-30 seconds (5 is the tested value): setting extraEnv replaces the whole default list, and without it encrypted requests can fail for up to 30 s each time the login to OpenBao reaches its maximum lifetime" -}}{{- end -}}
 {{- if not $r.storageclass.name -}}{{- fail "rustfs.storageclass.name must be set: the chart creates that StorageClass" -}}{{- end -}}
 {{- if $.Values.networkPolicy.enabled -}}
 {{- if not $.Values.networkPolicy.egress.dns -}}{{- fail "networkPolicy.egress.dns is empty: the store pods could not resolve each other. Set the cluster DNS address blocks, or set networkPolicy.enabled=false" -}}{{- end -}}

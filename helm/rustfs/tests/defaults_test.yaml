@@ -30,6 +30,7 @@ tests:
     template: charts/rustfs/templates/statefulset.yaml
     asserts:
       - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RUSTFS_KMS_VAULT_KUBERNETES_ROLE, value: consumer-store}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RUSTFS_KMS_TIMEOUT_SECS, value: "5"}}
       - notContains: {path: 'spec.template.spec.containers[0].env', content: {name: RUSTFS_KMS_VAULT_TOKEN}, any: true}
       - contains: {path: 'spec.template.spec.containers[0].envFrom', content: {secretRef: {name: rustfs-root}}}
       - lengthEqual: {path: 'spec.template.spec.containers[0].envFrom', count: 2}

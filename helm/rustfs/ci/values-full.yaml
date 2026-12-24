@@ -11,6 +11,8 @@ rustfs:
       value: consumer-store
     - name: RUSTFS_KMS_VAULT_CA_CERT
       value: /etc/openbao-ca/ca.crt
+    - name: RUSTFS_KMS_TIMEOUT_SECS
+      value: "5"
     - name: RUSTFS_KMS_VAULT_TRANSIT_METADATA_KV_MOUNT
       value: secret
 buckets:

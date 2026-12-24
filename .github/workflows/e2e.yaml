@@ -51,7 +51,7 @@ jobs:
   e2e:
     name: e2e (${{ matrix.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 110 # HOUR waits for a login of one hour to reach its maximum
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +61,7 @@ jobs:
           - {name: CAP, only: CAP, tmpfs: "160", groups: "run K OB CAP"}
           - {name: KO, only: KO, tmpfs: "", groups: "run K OB KO"}
           - {name: TTL, only: TTL, tmpfs: "", groups: "run K OB TTL"}
+          - {name: HOUR, only: HOUR, tmpfs: "", groups: "run K OB HOUR"}
           - {name: ROLL, only: ROLL, tmpfs: "", groups: "run K OB ROLL"}
           - {name: LOST, only: LOST, tmpfs: "", groups: "run K OB LOST"}
           - {name: RES, only: RES, tmpfs: "", otel: "1", groups: "run K OB RES"}

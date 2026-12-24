@@ -25,6 +25,19 @@ tests:
         - {name: RUSTFS_KMS_VAULT_CA_CERT, value: /etc/openbao-ca/ca.crt}
     asserts:
       - failedTemplate: {errorPattern: "RUSTFS_KMS_VAULT_KUBERNETES_ROLE"}
+  - it: refuses a list without the key-service timeout, naming it
+    set:
+      rustfs.extraEnv:
+        - {name: RUSTFS_KMS_VAULT_KUBERNETES_ROLE, value: consumer-rustfs}
+    asserts:
+      - failedTemplate: {errorPattern: "RUSTFS_KMS_TIMEOUT_SECS"}
+  - it: refuses a key-service timeout above 30 s
+    set:
+      rustfs.extraEnv:
+        - {name: RUSTFS_KMS_VAULT_KUBERNETES_ROLE, value: consumer-rustfs}
+        - {name: RUSTFS_KMS_TIMEOUT_SECS, value: "31"}
+    asserts:
+      - failedTemplate: {errorPattern: "RUSTFS_KMS_TIMEOUT_SECS"}
   - it: refuses a missing key
     set: {rustfs.config.rustfs.kms.vault.default_key: ""}
     asserts:

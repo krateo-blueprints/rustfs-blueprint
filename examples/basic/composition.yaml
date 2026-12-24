@@ -16,6 +16,8 @@ spec:
         value: consumer-rustfs
       - name: RUSTFS_KMS_VAULT_CA_CERT
         value: /etc/openbao-ca/ca.crt
+      - name: RUSTFS_KMS_TIMEOUT_SECS
+        value: "5"
     storageclass:
       dataStorageSize: 20Gi
   buckets:
