@@ -51,6 +51,11 @@ Prerequisites, all in the cluster: at least four schedulable nodes (the upstream
 there are four replicas), the platform OpenBao with a consumer for ServiceAccount `rustfs` in the namespace, a Transit
 key and the KV2 metadata mount (see [docs/usage.md](docs/usage.md)), and a CNI that enforces NetworkPolicy.
 
+**After a first installation, or after all servers were stopped,** wait until all four servers have been available for 45 seconds and restart them one after
+the other: `kubectl -n <namespace> rollout restart statefulset/rustfs`. Otherwise several servers can refuse encrypted requests at the same moment, for a few
+seconds once an hour. Clients should retry for about 15 seconds. RustFS has fixed the cause ([#10806](https://github.com/rustfs/rustfs/pull/10806)), but not
+released it yet; with that release this step goes away. Details: [docs/evaluation-results.md](docs/evaluation-results.md).
+
 ## Configure
 
 The root is **closed**. Keys: `rustfs` (the upstream chart's values, with pinned defaults), `storageClass`, `buckets`,
