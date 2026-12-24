@@ -26,7 +26,7 @@ sample() {
 scrape() { K -n otel exec scrape -- wget -qO- -T 10 http://otel-collector.otel.svc:8889/metrics 2>/dev/null; }
 metric() { scrape | grep -E "^$1(\{| )" | sed 's/^\(.\{0,170\}\).*/\1/'; }
 # HTTP status of a path on server N, asked on its loopback address without a login
-code() { K -n $NS exec -c rustfs rustfs-$1 -- bash -c 'exec 3<>/dev/tcp/127.0.0.1/9000 && printf "GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n" "$1" >&3 && head -1 <&3' _ "$2" 2>/dev/null | awk '{print $2}' | tr -d '\r'; }
+code() { K -n $NS exec -c rustfs rustfs-$1 -- curl -s -o /dev/null -m 10 -w '%{http_code}' "http://127.0.0.1:9000$2" 2>/dev/null; }  # the image has curl, no bash
 # last value of METRIC that server N itself pushed (series of removed pods stay in the collector for a while); $3: a label to match
 of() { local ip; ip=$(K -n $NS get pod rustfs-$1 -o jsonpath='{.status.podIP}'); scrape | grep -E "^$2\{" | grep -F "instance=\"$ip\"" | grep -F "${3:-}" | awk '{print $NF}' | head -1; }
 stat() { scrape | grep -E "^$1(\{| )" | awk '{print $NF}' | sort -n | tr '\n' ' '; }
@@ -37,7 +37,7 @@ n=0; for i in $(seq 1 40); do n=$(scrape | grep -c '^rustfs_'); [ "$n" -gt 0 ] &
 if [ "$n" = 0 ]; then
   record RES "diagnostics: collector log" INFO "$(K -n otel logs deploy/otel-collector --tail=15 2>&1 | tr '\n' '|' | cut -c1-900)"
   record RES "diagnostics: store pod env" INFO "$(K -n $NS exec -c rustfs rustfs-0 -- env 2>/dev/null | grep -E '^RUSTFS_OBS' | tr '\n' ' ')"
-  record RES "diagnostics: store pod to collector port 4318" INFO "$(K -n $NS exec -c rustfs rustfs-0 -- bash -c 'exec 3<>/dev/tcp/otel-collector.otel.svc/4318 && echo open' 2>&1 | tail -1 | cut -c1-200)"
+  record RES "diagnostics: store pod to collector port 4318" INFO "$(K -n $NS exec -c rustfs rustfs-0 -- curl -s -o /dev/null -m 10 -w 'HTTP %{http_code}' http://otel-collector.otel.svc:4318/ 2>&1 | tail -1 | cut -c1-200)"
   record RES "diagnostics: scrape pod to collector 8889" INFO "$(K -n otel exec scrape -- wget -qO- -T 5 http://otel-collector.otel.svc:8889/metrics 2>&1 | head -3 | tr '\n' '|' | cut -c1-300)"
 fi
 record RES "metric names the store exported" INFO "$(scrape | grep -E '^rustfs_' | sed 's/[{ ].*//' | sort -u | head -60 | tr '\n' ' ')"
