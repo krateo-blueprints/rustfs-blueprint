@@ -49,6 +49,10 @@ Re-running changes nothing. A declared policy is set to the declared state (perm
 - **Rotate an identity's key**: delete its Secret in the consumer namespace, then run the bootstrap again
   (`bootstrap.periodic.enabled` and `kubectl create job --from=cronjob/rustfs-bootstrap-periodic`, or change any value
   to get a new Job). The Secret is recreated and the user's key reset.
+- **After a fresh install or a complete stop**: wait until all four servers have been available for 45 seconds, then restart them one after the
+  other with `kubectl -n <namespace> rollout restart statefulset/rustfs`. Servers that start together also renew their login to the key service
+  together, and then all of them can refuse encrypted requests for the same few seconds once an hour. See
+  [evaluation-results.md](evaluation-results.md), "Key-service login reaches its maximum lifetime".
 - **Uninstall**: the StorageClass, the PVCs (and therefore the PVs, which are `Retain`), the root Secret and the identity
   Secrets stay. A reinstall with the same release name and namespace reattaches the same disks.
 - **Delete a PVC**: its PV becomes `Released` and must be re-bound by hand. That is the cost of keeping the data.
