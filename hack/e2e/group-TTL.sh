@@ -28,6 +28,9 @@ consumer_tokens() { # "accessor creation_epoch ttl" per line: tokens with the co
     bao_a token lookup -accessor -format=json "$acc" 2>/dev/null | jq -r --arg a "$acc" --argjson since "$1" 'select((.data.policies|index("consumer-rustfs")) != null and .data.creation_time >= $since) | "\($a) \(.data.creation_time) \(.data.ttl)"' 2>/dev/null
   done
 }
+count_alive() { # file from consumer_tokens; sets alive and checked. </dev/null: kubectl exec -i would read the rest of the list
+  local acc rest; alive=0; checked=0
+  while read -r acc rest; do checked=$((checked+1)); bao_a token lookup -accessor -format=json "$acc" </dev/null >/dev/null 2>&1 && alive=$((alive+1)); done < "$1"; }
 as recorder s3api put-object --bucket pam-recordings --key ttl/first --body /etc/hostname --server-side-encryption aws:kms --ssekms-key-id store-key
 [ $RC = 0 ] && record TTL "an encrypted write right after the restart succeeds" PASS ok || fatal TTL "first write" "$OUT"
 consumer_tokens "$T_RESTART" > "$WORK/ttl-t1.txt"
@@ -38,8 +41,8 @@ S0=$(store_state)
 # well past the 90 s maximum
 log "TTL: sleeping 160 s so that the first tokens are past their maximum TTL"
 sleep 160
-alive=0; while read -r acc rest; do bao_a token lookup -accessor -format=json "$acc" >/dev/null 2>&1 && alive=$((alive+1)); done < "$WORK/ttl-t1.txt"
-[ $alive = 0 ] && record TTL "control: all $n1 first tokens are expired in OpenBao (lookup by accessor fails)" PASS "after 160 s, max TTL 90 s" || record TTL "control: the first tokens are expired in OpenBao" INSTR "$alive of $n1 still valid"
+count_alive "$WORK/ttl-t1.txt"
+{ [ $alive = 0 ] && [ $checked = $n1 ]; } && record TTL "control: all $n1 first tokens are expired in OpenBao (lookup by accessor fails)" PASS "after 160 s, max TTL 90 s" || record TTL "control: the first tokens are expired in OpenBao" INSTR "$alive of $checked checked still valid, expected 0 of $n1"
 
 # One encrypted write after the other for $2 s, client retries off. Per line: epoch, ok or bad. Which server answers is up to the Service.
 write_loop() { # key prefix, seconds
@@ -69,7 +72,7 @@ T_PER=$(date +%s); K -n $NS rollout restart sts/rustfs >/dev/null 2>&1; sleep 5;
 S2=$(store_state); consumer_tokens "$T_PER" > "$WORK/ttl-p.txt"; np=$(wc -l < "$WORK/ttl-p.txt" | tr -d ' ')
 write_loop ttl/period 360 > "$WORK/ttl-period.txt" 2>/dev/null
 ok=$(count ok "$WORK/ttl-period.txt"); bad=$(count bad "$WORK/ttl-period.txt")
-alive=0; while read -r acc rest; do bao_a token lookup -accessor -format=json "$acc" >/dev/null 2>&1 && alive=$((alive+1)); done < "$WORK/ttl-p.txt"
-{ [ $np -ge 4 ] && [ $alive = $np ]; } && record TTL "control: the $np periodic logins are still the same after 360 s, three times their period" PASS "renewed, not replaced" || record TTL "control: the periodic logins live on" INSTR "$alive of $np"
+count_alive "$WORK/ttl-p.txt"
+{ [ $np -ge 4 ] && [ $checked = $np ] && [ $alive = $np ]; } && record TTL "control: the $np periodic logins are still the same after 360 s, three times their period" PASS "renewed, not replaced" || record TTL "control: the periodic logins live on" INSTR "$alive of $checked checked, expected $np"
 { [ $ok -ge 60 ] && [ $bad = 0 ]; } && record TTL "with periodic logins no encrypted write is refused in 360 s" PASS "$ok writes, 0 refused" || record TTL "with periodic logins no encrypted write is refused in 360 s" FAIL "ok=$ok bad=$bad, longest $(longest_bad "$WORK/ttl-period.txt") s"
 [ "$S2" = "$(store_state)" ] && record TTL "the store pods were not restarted with the periodic logins" PASS "$S2" || record TTL "the store pods were not restarted with the periodic logins" FAIL "$S2"
