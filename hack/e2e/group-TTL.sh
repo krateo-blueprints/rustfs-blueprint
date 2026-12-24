@@ -57,6 +57,7 @@ measure() { # label, seconds, longest pause allowed
     [ "$exp" -ge $((secs / 90 - 1)) ] && record TTL "$label, rustfs-$i, control: the login reached its maximum during the test" PASS "$exp times" || record TTL "$label, rustfs-$i, control: the login reached its maximum during the test" INSTR "$exp pauses seen, at least $((secs / 90 - 1)) expected"
     { [ "$lb" -le "$max" ] && [ "$tail60" -ge 5 ]; } && record TTL "$label, rustfs-$i: every pause ends by itself within $max s" PASS "$bad of $((ok+bad)) writes refused in $secs s, longest pause $lb s" || record TTL "$label, rustfs-$i: every pause ends by itself within $max s" FAIL "$bad of $((ok+bad)) refused, longest $lb s, ok in the last 100 s: $tail60"
   done
+  record TTL "$label: do the pauses of the servers fall together" INFO "$(overlap)"
   [ "$(role_ttl)" = "60 90 0" ] && record TTL "$label, control: the role still has the short lifetimes at the end" PASS "60 90 0" || record TTL "$label, control: the role still has the short lifetimes at the end" INSTR "$(role_ttl)"
 }
 measure "timeout 30 s" 300 40

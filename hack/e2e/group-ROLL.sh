@@ -37,6 +37,11 @@ for mode in "1 raw (client retries off)" "5 default (client default retries)"; d
   wait_ready 300s >/dev/null 2>&1; sleep 20
 done
 
+# The servers' logins to the key service end one by one or together, depending on when they started: logins made since the last rolling restart began.
+. "$here/hack/e2e/lib-login.sh"
+consumer_tokens "$T0" > "$WORK/roll-logins.txt"
+record ROLL "logins of the servers after a rolling restart" INFO "$(login_spread "$WORK/roll-logins.txt")"
+
 # A second restart while the servers are Ready but not settled yet, as with two changes shortly after each other.
 settled || fatal ROLL "settled" "not settled before the early restart"
 K -n $NS delete pod rustfs-0 rustfs-1 rustfs-2 rustfs-3 --wait=true >/dev/null 2>&1; wait_ready 5s; for i in $(seq 1 120); do [ "$(K -n $NS get sts rustfs -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = 4 ] && break; sleep 1; done

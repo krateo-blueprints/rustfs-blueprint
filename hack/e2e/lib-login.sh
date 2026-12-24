@@ -21,3 +21,23 @@ server_loops() { # key prefix, end epoch
   wait "${pids[@]}"
 }
 pauses() { awk '$2=="bad"{if(!l || $1-l>40)n++; l=$1} END{print n+0}' "$1"; } # refusals more than 40 s apart are different pauses
+# Do the pauses of the servers fall together? Seconds in which 1, 2, 3 or all 4 servers refused, from the first refusal to the last of each server's pause.
+overlap() { python3 - "$WORK" <<'PY'
+import sys
+iv=[]
+for i in range(4):
+    g=[]
+    for l in open(f"{sys.argv[1]}/s{i}.txt"):
+        t,r=l.split()
+        if r=="bad":
+            if not g or int(t)-g[-1][1]>40: g.append([int(t),int(t)])
+            g[-1][1]=int(t)
+    iv.append(g)
+n={}
+for g in iv:
+    for a,b in g:
+        for s in range(a,b+1): n[s]=n.get(s,0)+1
+print("seconds with 1, 2, 3, all 4 servers refusing at the same time: "+", ".join(str(sum(v==k for v in n.values())) for k in (1,2,3,4)))
+PY
+}
+login_spread() { awk '{print $2}' "$1" | sort -n | awk 'NR==1{a=$1} {b=$1; s=s" "($1-a)} END{print NR" logins, seconds after the first:"s}'; } # file from consumer_tokens

@@ -19,4 +19,6 @@ for i in 0 1 2 3; do
   [ "$w" = 1 ] || { record HOUR "control: the writes to rustfs-$i ran until the end" INSTR "they stopped early"; continue; }
   { [ $ok -ge 1000 ] && [ $lb -le 10 ] && [ $t -ge 20 ]; } && record HOUR "rustfs-$i: across the one-hour maximum the pause stays within 10 s and it accepts writes afterwards" PASS "$bad of $((ok+bad)) writes refused, longest pause $lb s" || record HOUR "rustfs-$i: across the one-hour maximum the pause stays within 10 s" FAIL "ok=$ok bad=$bad, longest $lb s, ok in the last 2 minutes: $t"
 done
+record HOUR "first logins after a fresh install" INFO "$(login_spread "$WORK/h1.txt")"
+record HOUR "do the pauses of the servers fall together" INFO "$(overlap)"
 [ "$S0" = "$(store_state)" ] && record HOUR "the store pods were not restarted" PASS "$S0" || record HOUR "the store pods were not restarted" FAIL "$S0"
