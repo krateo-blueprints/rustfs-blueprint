@@ -11,7 +11,7 @@ timestamp: 2026-12-24T00:00:00+00:00
 ---
 # Evaluation results (RustFS 1.1.0, four servers, one drive each)
 
-Each line says how it is known: **T** tested, **D** read in the upstream documentation, **U** unknown.
+Each line says how it is known: **T** tested, **D** read in the upstream documentation, **S** read in the upstream source, **U** unknown.
 Setup: the packaged chart on kind (four workers, required anti-affinity), one erasure set of four drives with the default parity (two data, two parity: reads need 2 drives, writes need 3), Object Lock COMPLIANCE on every bucket, encryption through an OpenBao transit key, store login by Kubernetes auth.
 Image: `rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620`.
 
