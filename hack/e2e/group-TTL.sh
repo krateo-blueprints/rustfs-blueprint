@@ -18,6 +18,13 @@ bao_a write $ROLE "${args[@]}" >/dev/null 2>&1 || fatal TTL "role write" "cannot
 r2=$(bao_a read -format=json $ROLE)
 { [ "$(echo "$r2" | jq -r '.data.token_ttl')" = 60 ] && [ "$(echo "$r2" | jq -r '.data.token_max_ttl')" = 90 ] && [ "$(echo "$r2" | jq -r '.data.token_period // 0')" = 0 ]; } && record TTL "control: the role now has a 60 s TTL and a 90 s max TTL (no period)" PASS "bound names/namespaces/policies kept: $(echo "$r2" | jq -r '[.data.bound_service_account_names[], .data.bound_service_account_namespaces[]] | join(",")')" || fatal TTL "role" "the role does not carry the short TTL: $(echo "$r2" | jq -c '.data | {token_ttl, token_max_ttl, token_period}')"
 
+# OpenBao's own reconcile job writes the role back every 10 minutes. Without this pause the short lifetimes disappear in the middle of the
+# test, no login expires any more and "nothing was refused" means nothing (it happened on 24 December).
+K -n $NS_BAO patch cronjob openbao-reconcile -p '{"spec":{"suspend":true}}' >/dev/null 2>&1; for _ in $(seq 1 24); do [ -z "$(K -n $NS_BAO get cronjob openbao-reconcile -o jsonpath='{.status.active}')" ] && break; sleep 5; done
+[ "$(K -n $NS_BAO get cronjob openbao-reconcile -o jsonpath='{.spec.suspend}')" = true ] || fatal TTL "reconcile" "cannot pause OpenBao's reconcile job"
+bao_a write $ROLE "${args[@]}" >/dev/null 2>&1; role_ttl() { bao_a read -format=json $ROLE 2>/dev/null | jq -r '"\(.data.token_ttl) \(.data.token_max_ttl) \(.data.token_period // 0)"'; }
+[ "$(role_ttl)" = "60 90 0" ] && record TTL "control: OpenBao's reconcile job is paused and the role keeps the short lifetimes" PASS "60 90 0" || fatal TTL "role" "$(role_ttl)"
+
 # fresh logins with the short TTL: one restart of the set
 T_RESTART=$(date +%s)
 # The first part measures RustFS with its own default timeout of 30 s; the blueprint installs it with 5 s.
@@ -37,27 +44,26 @@ count_alive "$WORK/ttl-t1.txt"
 { [ $alive = 0 ] && [ $checked = $n1 ]; } && record TTL "control: all $n1 first tokens are expired in OpenBao (lookup by accessor fails)" PASS "after 160 s, max TTL 90 s" || record TTL "control: the first tokens are expired in OpenBao" INSTR "$alive of $checked checked still valid, expected 0 of $n1"
 
 
-# A login that reaches its maximum lifetime. RustFS renews at half the remaining lifetime and refuses a login with less than its
-# timeout (30 s) left. The key service cuts each renewal at the maximum, so before the end of every cycle the store refuses
-# encrypted requests for a moment, until the renewal fails and it logs in again. Measured here, not hidden; it has to end by itself.
-write_loop ttl/max 240 > "$WORK/ttl-max.txt" 2>/dev/null
-ok=$(count ok "$WORK/ttl-max.txt"); bad=$(count bad "$WORK/ttl-max.txt")
-record TTL "KNOWN LIMIT, logins with a maximum lifetime of 90 s: encrypted writes refused" INFO "$bad of $((ok+bad)) writes in 240 s, longest time in a row $(longest_bad "$WORK/ttl-max.txt") s"
-{ [ $ok -ge 20 ] && [ "$(longest_bad "$WORK/ttl-max.txt")" -le 60 ]; } && record TTL "after each expiry encrypted writes work again by themselves within 60 s" PASS "$ok writes ok" || record TTL "after each expiry encrypted writes work again by themselves within 60 s" FAIL "ok=$ok bad=$bad, $(longest_bad "$WORK/ttl-max.txt") s"
-consumer_tokens "$((T_RESTART + 91))" > "$WORK/ttl-t2.txt"
-new=$(wc -l < "$WORK/ttl-t2.txt" | tr -d ' ')
-[ $new -ge 1 ] && record TTL "the store logged in again by itself: $new token(s) in OpenBao issued after the first ones had expired" PASS "no restart" || record TTL "the store logged in again by itself" FAIL "no new consumer token"
+# A login that reaches its maximum lifetime. RustFS renews at half the remaining lifetime and refuses a login with less than its timeout
+# left, so before the end of every cycle a server refuses encrypted requests for about that long, then logs in again. Each server is
+# measured on its own address: behind the Service a server that never came back would be hidden by the others.
+measure() { # label, seconds, longest pause allowed
+  local label=$1 secs=$2 max=$3 i ok bad lb exp tail60 end t0
+  t0=$(date +%s); end=$((t0 + secs)); server_loops "ttl/$label" "$end"
+  for i in 0 1 2 3; do
+    ok=$(count ok "$WORK/s$i.txt"); bad=$(count bad "$WORK/s$i.txt"); lb=$(longest_bad "$WORK/s$i.txt"); exp=$(pauses "$WORK/s$i.txt")
+    tail60=$(awk -v e="$end" '$1>e-100 && $2=="ok"{n++} END{print n+0}' "$WORK/s$i.txt")
+    # 90 s per cycle: at least secs/90 - 1 pauses have to be seen, or the logins did not expire and the numbers mean nothing
+    [ "$exp" -ge $((secs / 90 - 1)) ] && record TTL "$label, rustfs-$i, control: the login reached its maximum during the test" PASS "$exp times" || record TTL "$label, rustfs-$i, control: the login reached its maximum during the test" INSTR "$exp pauses seen, at least $((secs / 90 - 1)) expected"
+    { [ "$lb" -le "$max" ] && [ "$tail60" -ge 5 ]; } && record TTL "$label, rustfs-$i: every pause ends by itself within $max s" PASS "$bad of $((ok+bad)) writes refused in $secs s, longest pause $lb s" || record TTL "$label, rustfs-$i: every pause ends by itself within $max s" FAIL "$bad of $((ok+bad)) refused, longest $lb s, ok in the last 100 s: $tail60"
+  done
+  [ "$(role_ttl)" = "60 90 0" ] && record TTL "$label, control: the role still has the short lifetimes at the end" PASS "60 90 0" || record TTL "$label, control: the role still has the short lifetimes at the end" INSTR "$(role_ttl)"
+}
+measure "timeout 30 s" 300 40
 S1=$(store_state); [ "$S0" = "$S1" ] && record TTL "the store pods were not restarted during the test (same uids and restart counts)" PASS "$S1" || record TTL "the store pods were not restarted during the test" FAIL "before: $S0 after: $S1"
-record TTL "store log lines about the login (last 3, cut)" INFO "$(K -n $NS logs rustfs-0 -c rustfs --tail=500 2>&1 | grep -iE 'login|token|vault' | tail -3 | cut -c1-200 | tr '\n' '|')"
 
-# The same maximum lifetime with the blueprint's timeout of 5 s: the store then refuses a login only for its last 5 s. Three rounds, each after
-# a restart, because the result depends on where in its cycle each server's login is (with 30 s it varied between 6 and 88 writes).
-for round in 1 2 3; do
-  if [ $round = 1 ]; then K -n $NS set env sts/rustfs -c rustfs RUSTFS_KMS_TIMEOUT_SECS=5 >/dev/null 2>&1 || fatal TTL "timeout" "cannot set the variable"; else K -n $NS rollout restart sts/rustfs >/dev/null 2>&1; fi
-  T_R=$(date +%s); sleep 5; wait_ready 600s || fatal TTL "restart" "not Ready in round $round"
-  sleep 100; write_loop ttl/short$round 240 > "$WORK/ttl-short.txt" 2>/dev/null
-  ok=$(count ok "$WORK/ttl-short.txt"); bad=$(count bad "$WORK/ttl-short.txt"); lb=$(longest_bad "$WORK/ttl-short.txt")
-  consumer_tokens "$((T_R + 95))" > "$WORK/ttl-r.txt"; nr=$(wc -l < "$WORK/ttl-r.txt" | tr -d ' ')
-  [ "$nr" -ge 3 ] && record TTL "round $round, control: the servers logged in again during the round" PASS "$nr new logins valid at the end" || record TTL "round $round, control: every server logged in again during the round" INSTR "only $nr new logins, at least 3 expected (one may be between two logins)"
-  { [ $ok -ge 20 ] && [ $lb -le 10 ]; } && record TTL "round $round, timeout 5 s: the pause stays within 10 s" PASS "$bad of $((ok+bad)) writes refused in 240 s, longest time in a row $lb s" || record TTL "round $round, timeout 5 s: the pause stays within 10 s" FAIL "ok=$ok bad=$bad, $lb s"
-done
+# the blueprint's own value
+K -n $NS set env sts/rustfs -c rustfs RUSTFS_KMS_TIMEOUT_SECS=5 >/dev/null 2>&1 || fatal TTL "timeout" "cannot set the variable"
+sleep 5; wait_ready 600s || fatal TTL "restart" "not Ready with 5 s"
+measure "timeout 5 s" 480 10
+K -n $NS_BAO patch cronjob openbao-reconcile -p '{"spec":{"suspend":false}}' >/dev/null 2>&1
