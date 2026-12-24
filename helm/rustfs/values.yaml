@@ -54,6 +54,8 @@ rustfs:
   # Kubernetes authentication to OpenBao: the pod's ServiceAccount is the identity, no token is distributed.
   # RUSTFS_KMS_VAULT_KUBERNETES_ROLE must be the OpenBao consumer role (consumer-<name>) bound to
   # ServiceAccount `rustfs` in this namespace; the CA comes from the ConfigMap the openbao chart publishes.
+  # If the role has a maximum token lifetime, encrypted requests can fail for a moment each time it is reached. See
+  # docs/evaluation-results.md, "Key-service login reaches its maximum lifetime".
   extraEnv:
     - name: RUSTFS_KMS_VAULT_KUBERNETES_ROLE
       value: ""

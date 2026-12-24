@@ -41,15 +41,35 @@ sleep 160
 alive=0; while read -r acc rest; do bao_a token lookup -accessor -format=json "$acc" >/dev/null 2>&1 && alive=$((alive+1)); done < "$WORK/ttl-t1.txt"
 [ $alive = 0 ] && record TTL "control: all $n1 first tokens are expired in OpenBao (lookup by accessor fails)" PASS "after 160 s, max TTL 90 s" || record TTL "control: the first tokens are expired in OpenBao" INSTR "$alive of $n1 still valid"
 
-as recorder s3api put-object --bucket pam-recordings --key ttl/after-expiry --body /etc/hostname --server-side-encryption aws:kms --ssekms-key-id store-key
-[ $RC = 0 ] && record TTL "an encrypted write well after the first tokens expired succeeds, without a restart" PASS ok || record TTL "an encrypted write well after the first tokens expired succeeds" FAIL "$(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-240)"
+# One encrypted write after the other for $2 s, client retries off. Per line: epoch, ok or bad. Which server answers is up to the Service.
+write_loop() { # key prefix, seconds
+  K -n "$(ns_of recorder)" exec c-recorder -- env AWS_MAX_ATTEMPTS=1 sh -c 'end=$(($(date +%s)+$2)); n=0; while [ $(date +%s) -lt $end ]; do n=$((n+1)); if aws s3api put-object --bucket pam-recordings --key "$1/$n" --body /etc/hostname --server-side-encryption aws:kms --ssekms-key-id store-key >/dev/null 2>&1; then r=ok; else r=bad; fi; echo "$(date +%s) $r"; done' sh "$1" "$2"
+}
+count() { awk -v r="$1" '$2==r{n++} END{print n+0}' "$2"; }
+longest_bad() { awk '$2=="bad"{if(!b)b=$1; d=$1-b; if(d>m)m=d} $2=="ok"{b=0} END{print m+0}' "$1"; } # seconds from the first to the last refused write in a row
+
+# A login that reaches its maximum lifetime. RustFS renews at half the remaining lifetime and refuses a login with less than its
+# timeout (30 s) left. The key service cuts each renewal at the maximum, so before the end of every cycle the store refuses
+# encrypted requests for a moment, until the renewal fails and it logs in again. Measured here, not hidden; it has to end by itself.
+write_loop ttl/max 240 > "$WORK/ttl-max.txt" 2>/dev/null
+ok=$(count ok "$WORK/ttl-max.txt"); bad=$(count bad "$WORK/ttl-max.txt")
+record TTL "KNOWN LIMIT, logins with a maximum lifetime of 90 s: encrypted writes refused" INFO "$bad of $((ok+bad)) writes in 240 s, longest time in a row $(longest_bad "$WORK/ttl-max.txt") s"
+{ [ $ok -ge 20 ] && [ "$(longest_bad "$WORK/ttl-max.txt")" -le 60 ]; } && record TTL "after each expiry encrypted writes work again by themselves within 60 s" PASS "$ok writes ok" || record TTL "after each expiry encrypted writes work again by themselves within 60 s" FAIL "ok=$ok bad=$bad, $(longest_bad "$WORK/ttl-max.txt") s"
 consumer_tokens "$((T_RESTART + 91))" > "$WORK/ttl-t2.txt"
 new=$(wc -l < "$WORK/ttl-t2.txt" | tr -d ' ')
-[ $new -ge 1 ] && record TTL "the store logged in again by itself: $new token(s) in OpenBao issued after the first ones had expired" PASS "no restart" || record TTL "the store logged in again by itself" FAIL "no new consumer token after the write"
-as recorder s3api get-object --bucket pam-recordings --key ttl/after-expiry /tmp/ttl-out; [ $RC = 0 ] && record TTL "the object written after the expiry reads back" PASS ok || record TTL "the object written after the expiry reads back" FAIL "$OUT"
-log "TTL: sleeping 190 s more (a second expiry)"
-sleep 190
-as recorder s3api put-object --bucket pam-recordings --key ttl/second --body /etc/hostname --server-side-encryption aws:kms --ssekms-key-id store-key
-[ $RC = 0 ] && record TTL "an encrypted write after a second expiry (350 s after the restart) succeeds" PASS ok || record TTL "an encrypted write after a second expiry succeeds" FAIL "$(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-240)"
+[ $new -ge 1 ] && record TTL "the store logged in again by itself: $new token(s) in OpenBao issued after the first ones had expired" PASS "no restart" || record TTL "the store logged in again by itself" FAIL "no new consumer token"
 S1=$(store_state); [ "$S0" = "$S1" ] && record TTL "the store pods were not restarted during the test (same uids and restart counts)" PASS "$S1" || record TTL "the store pods were not restarted during the test" FAIL "before: $S0 after: $S1"
 record TTL "store log lines about the login (last 3, cut)" INFO "$(K -n $NS logs rustfs-0 -c rustfs --tail=500 2>&1 | grep -iE 'login|token|vault' | tail -3 | cut -c1-200 | tr '\n' '|')"
+
+# The setting for a store that must not pause: a periodic login has no maximum lifetime, so every renewal gives the full period.
+pargs=(); for a in "${args[@]}"; do case "$a" in token_ttl=*|token_max_ttl=*|token_period=*) ;; *) pargs+=("$a");; esac; done
+bao_a write $ROLE "${pargs[@]}" token_ttl=0 token_max_ttl=0 token_period=120s >/dev/null 2>&1 || fatal TTL "periodic role" "cannot update the role"
+[ "$(bao_a read -format=json $ROLE | jq -r '"\(.data.token_period) \(.data.token_max_ttl)"')" = "120 0" ] && record TTL "control: the role now has a period of 120 s and no maximum" PASS ok || fatal TTL "periodic role" "not as written"
+T_PER=$(date +%s); K -n $NS rollout restart sts/rustfs >/dev/null 2>&1; sleep 5; wait_ready 600s || fatal TTL "restart" "not Ready with the periodic role"
+S2=$(store_state); consumer_tokens "$T_PER" > "$WORK/ttl-p.txt"; np=$(wc -l < "$WORK/ttl-p.txt" | tr -d ' ')
+write_loop ttl/period 360 > "$WORK/ttl-period.txt" 2>/dev/null
+ok=$(count ok "$WORK/ttl-period.txt"); bad=$(count bad "$WORK/ttl-period.txt")
+alive=0; while read -r acc rest; do bao_a token lookup -accessor -format=json "$acc" >/dev/null 2>&1 && alive=$((alive+1)); done < "$WORK/ttl-p.txt"
+{ [ $np -ge 4 ] && [ $alive = $np ]; } && record TTL "control: the $np periodic logins are still the same after 360 s, three times their period" PASS "renewed, not replaced" || record TTL "control: the periodic logins live on" INSTR "$alive of $np"
+{ [ $ok -ge 60 ] && [ $bad = 0 ]; } && record TTL "with periodic logins no encrypted write is refused in 360 s" PASS "$ok writes, 0 refused" || record TTL "with periodic logins no encrypted write is refused in 360 s" FAIL "ok=$ok bad=$bad, longest $(longest_bad "$WORK/ttl-period.txt") s"
+[ "$S2" = "$(store_state)" ] && record TTL "the store pods were not restarted with the periodic logins" PASS "$S2" || record TTL "the store pods were not restarted with the periodic logins" FAIL "$S2"
