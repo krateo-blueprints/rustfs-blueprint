@@ -1,0 +1,9 @@
+RustFS is installed in the namespace {{ .Release.Namespace }}.
+
+One step after a first installation or after all servers were stopped: when all four servers have been available for 45 seconds, restart them one
+after the other:
+
+  kubectl -n {{ .Release.Namespace }} rollout restart statefulset/rustfs
+
+Otherwise several servers can renew their login to OpenBao at the same moment and refuse encrypted requests (503, clients should retry) for a few
+seconds once an hour. Needed with RustFS 1.1.0 only; the fix is merged there (rustfs/rustfs#10806) but not released yet.

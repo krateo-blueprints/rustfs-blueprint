@@ -1,0 +1,29 @@
+{{- if or .Values.buckets .Values.identities }}
+{{- include "rfbp.guards" . -}}
+{{- $kms := include "rfbp.kmsKey" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rfbp.fullname" . }}-bootstrap
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rfbp.labels" . | nindent 4 }}
+data:
+  # name mode amount unit keyId
+  buckets.tsv: |
+    {{- range .Values.buckets }}
+    {{ .name }} {{ lower .objectLock.mode }} {{ ternary .objectLock.days .objectLock.years (not (empty .objectLock.days)) }} {{ ternary "days" "years" (not (empty .objectLock.days)) }} {{ default $kms (default "" (.encryption | default dict).keyId) }}
+    {{- end }}
+  # name secretName secretNamespace
+  identities.tsv: |
+    {{- range .Values.identities }}
+    {{ .name }} {{ .secret.name }} {{ .secret.namespace }}
+    {{- end }}
+  {{- range .Values.identities }}
+  policy-{{ .name }}.json: {{ include "rfbp.policy" . | quote }}
+  {{- end }}
+  identity-secrets.sh: |
+    {{- .Files.Get "files/identity-secrets.sh" | nindent 4 }}
+  reconcile.sh: |
+    {{- .Files.Get "files/reconcile.sh" | nindent 4 }}
+{{- end }}

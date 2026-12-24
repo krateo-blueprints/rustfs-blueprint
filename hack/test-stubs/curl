@@ -1,0 +1,3 @@
+#!/bin/sh
+# prints the http code the script asks for with -w and succeeds
+echo 200

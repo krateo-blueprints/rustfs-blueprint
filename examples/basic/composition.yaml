@@ -1,0 +1,50 @@
+apiVersion: composition.krateo.io/v0-1-0
+kind: Rustfs
+metadata:
+  name: rustfs
+  namespace: store
+spec:
+  rustfs:
+    config:
+      rustfs:
+        kms:
+          vault:
+            vault_address: https://openbao-active.openbao.svc:8200
+            default_key: store-key
+    extraEnv:
+      - name: RUSTFS_KMS_VAULT_KUBERNETES_ROLE
+        value: consumer-rustfs
+      - name: RUSTFS_KMS_VAULT_CA_CERT
+        value: /etc/openbao-ca/ca.crt
+      - name: RUSTFS_KMS_TIMEOUT_SECS
+        value: "5"
+    storageclass:
+      dataStorageSize: 20Gi
+  buckets:
+    - name: archive
+      objectLock: {mode: COMPLIANCE, days: 365}
+    - name: exports
+      objectLock: {mode: COMPLIANCE, years: 1}
+  identities:
+    - name: archive-writer
+      secret: {name: archive-writer-s3, namespace: app-a}
+      statements:
+        - actions: [s3:PutObject, s3:PutObjectRetention, s3:GetObjectRetention, s3:GetObject]
+          objects: [{bucket: archive, prefix: ""}]
+    - name: exports-verifier
+      secret: {name: exports-verifier-s3, namespace: app-b}
+      statements:
+        - actions: [s3:GetObject, s3:GetObjectRetention]
+          objects: [{bucket: exports, prefix: out/}]
+        - actions: [s3:ListBucket]
+          buckets: [{bucket: exports, listPrefix: out/}]
+  networkPolicy:
+    ingress:
+      from:
+        - namespaceSelector: {matchLabels: {store-client: "true"}}
+    egress:
+      dns:
+        - cidr: 10.244.0.0/16
+      openbao:
+        - cidr: 10.244.0.0/16
+          ports: [8200]

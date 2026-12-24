@@ -1,0 +1,56 @@
+# Fixture: every feature on. Names are test data only.
+rustfs:
+  config:
+    rustfs:
+      kms:
+        vault:
+          vault_address: https://openbao-active.openbao.svc:8200
+          default_key: store-key
+  extraEnv:
+    - name: RUSTFS_KMS_VAULT_KUBERNETES_ROLE
+      value: consumer-store
+    - name: RUSTFS_KMS_VAULT_CA_CERT
+      value: /etc/openbao-ca/ca.crt
+    - name: RUSTFS_KMS_TIMEOUT_SECS
+      value: "5"
+    - name: RUSTFS_KMS_VAULT_TRANSIT_METADATA_KV_MOUNT
+      value: secret
+buckets:
+  - name: locked-a
+    objectLock: {mode: COMPLIANCE, days: 30}
+  - name: locked-b
+    objectLock: {mode: COMPLIANCE, years: 1}
+    encryption: {keyId: other-key}
+identities:
+  - name: writer
+    secret: {name: writer-s3, namespace: app-a}
+    statements:
+      - actions: [s3:PutObject, s3:PutObjectRetention, s3:GetObjectRetention, s3:GetObject]
+        objects: [{bucket: locked-a, prefix: sessions/}]
+  - name: verifier
+    secret: {name: verifier-s3, namespace: app-b}
+    statements:
+      - actions: [s3:GetObject, s3:GetObjectRetention, s3:GetObjectLegalHold]
+        objects: [{bucket: locked-b, prefix: export/}]
+      - actions: [s3:ListBucket]
+        buckets: [{bucket: locked-b, listPrefix: export/}]
+bootstrap:
+  periodic: {enabled: true}
+networkPolicy:
+  ingress:
+    from:
+      - namespaceSelector: {matchLabels: {store-client: "true"}}
+        podSelector: {matchLabels: {role: client}}
+      - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: app-b}}
+  egress:
+    dns:
+      - cidr: 10.244.0.0/16
+    openbao:
+      - cidr: 10.244.0.0/16
+        ports: [8200]
+
+# no default provisioner: the fixture picks one so the suite renders
+storageClass:
+  provisioner: rancher.io/local-path
+  parameters: {}
+  allowVolumeExpansion: false

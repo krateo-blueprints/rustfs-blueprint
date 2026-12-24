@@ -1,0 +1,20 @@
+{{- include "rfbp.guards" . -}}
+# The class the store PVCs use. Retain and WaitForFirstConsumer are fixed here and are not values: a store
+# of locked objects must not lose its disks to a PVC delete. helm.sh/resource-policy: keep leaves the class
+# when the release is uninstalled (a StatefulSet's PVCs are not Helm's, so they are left as well).
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .Values.rustfs.storageclass.name }}
+  labels:
+    {{- include "rfbp.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+provisioner: {{ required "storageClass.provisioner must be set" .Values.storageClass.provisioner }}
+{{- with .Values.storageClass.parameters }}
+parameters:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: {{ .Values.storageClass.allowVolumeExpansion | default false }}

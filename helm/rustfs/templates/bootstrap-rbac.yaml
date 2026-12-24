@@ -1,0 +1,82 @@
+{{- $fn := include "rfbp.fullname" . -}}
+{{- $root := include "rfbp.rootSecret" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $needJobs := or .Values.bootstrap.rootSecret.generate .Values.identities .Values.buckets -}}
+{{- if $needJobs }}
+{{- include "rfbp.guards" . -}}
+# One ServiceAccount for the bootstrap pods. It is NOT mounted automatically: the API token is projected into
+# the one container that needs it (the kubectl one) and never into the container that holds the root key.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $fn }}-bootstrap
+  namespace: {{ $ns }}
+  labels:
+    {{- include "rfbp.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+{{- if .Values.bootstrap.rootSecret.generate }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $fn }}-bootstrap-root
+  namespace: {{ $ns }}
+  labels:
+    {{- include "rfbp.labels" . | nindent 4 }}
+rules:
+  # create cannot be limited by name; get/patch can and are.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ $root | quote }}]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $fn }}-bootstrap-root
+  namespace: {{ $ns }}
+  labels:
+    {{- include "rfbp.labels" . | nindent 4 }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $fn }}-bootstrap-root}
+subjects:
+  - {kind: ServiceAccount, name: {{ $fn }}-bootstrap, namespace: {{ $ns }}}
+{{- end }}
+{{- /* one Role per distinct namespace that receives identity Secrets */}}
+{{- $byNs := dict }}
+{{- range .Values.identities }}
+{{- $names := get $byNs .secret.namespace | default list }}
+{{- $_ := set $byNs .secret.namespace (append $names .secret.name) }}
+{{- end }}
+{{- range $sns := keys $byNs | sortAlpha }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $fn }}-bootstrap-identities
+  namespace: {{ $sns }}
+  labels:
+    {{- include "rfbp.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: {{ get $byNs $sns | uniq | sortAlpha | toJson }}
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $fn }}-bootstrap-identities
+  namespace: {{ $sns }}
+  labels:
+    {{- include "rfbp.labels" $ | nindent 4 }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $fn }}-bootstrap-identities}
+subjects:
+  - {kind: ServiceAccount, name: {{ $fn }}-bootstrap, namespace: {{ $ns }}}
+{{- end }}
+{{- end }}

@@ -1,0 +1,144 @@
+name: e2e
+
+# The full end-to-end (hack/e2e.sh) on a kind cluster: the packaged chart next to a real OpenBao, every group
+# (run K OB A S L LK LKC G V N B R X). It is ONE job on purpose: the groups share one installed store and run in order
+# (install, auth, encryption, locks, network policy, idempotence, uninstall and reinstall), so splitting them would need a
+# second install per group and would not test the same thing. The job fails unless the script exits 0 (0 FAIL and 0 INSTR)
+# AND every group listed below reports PASS in the summary, so a group that silently did not run is a failure.
+#
+# Public repo: the log and the artifact are public. Credentials are generated inside the cluster (throwaway, per run), the
+# script scrubs tokens from its log, and the log is scanned (with a planted control) before it is uploaded.
+on:
+  pull_request:
+    paths:
+      - "helm/**"
+      - "hack/**"
+      - ".github/workflows/e2e.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  KUBECTL_VERSION: v1.36.2
+  KUBECTL_SHA256: 1e9045ec32bea85da43de85f0065358529ea7c7a152eca78154fba5b58c27d82
+  HELM_VERSION: v3.19.0
+  HELM_SHA256: a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
+  # the openbao chart the e2e installs next to the store (public repo); a commit, not a branch
+  OPENBAO_REF: b1b258d3145e19121b2a2204acb8a23860a3e5e8
+
+jobs:
+  # every hack/e2e/group-<name>.sh has a matrix entry below and the reverse, so a group cannot be added and never run
+  covered:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Every separate group file has a job, every job has a group file
+        run: hack/check-e2e-groups.sh
+
+  # The core groups share one install and run in order in one job. D (a server loses its data), CAP (a full store) and KO
+  # (the key service is sealed) are destructive, so each has its own cluster and install in its own parallel job.
+  e2e:
+    name: e2e (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 110 # HOUR waits for a login of one hour to reach its maximum
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: core, only: "", tmpfs: "", groups: "run K OB A S L LK LKC G V N B R X"}
+          - {name: D, only: D, tmpfs: "", groups: "run K OB D"}
+          - {name: CAP, only: CAP, tmpfs: "160", groups: "run K OB CAP"}
+          - {name: KO, only: KO, tmpfs: "", groups: "run K OB KO"}
+          - {name: TTL, only: TTL, tmpfs: "", groups: "run K OB TTL"}
+          - {name: HOUR, only: HOUR, tmpfs: "", groups: "run K OB HOUR"}
+          - {name: ROLL, only: ROLL, tmpfs: "", groups: "run K OB ROLL"}
+          - {name: LOST, only: LOST, tmpfs: "", groups: "run K OB LOST"}
+          - {name: RES, only: RES, tmpfs: "", otel: "1", groups: "run K OB RES"}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install kind, kubectl and helm at pinned versions, each checked against its published checksum
+        run: |
+          set -eu
+          d=$RUNNER_TEMP/bin; mkdir -p "$d"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$d/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  $d/kind" | sha256sum -c -
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$d/kubectl" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          echo "${KUBECTL_SHA256}  $d/kubectl" | sha256sum -c -
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
+          mv "$RUNNER_TEMP/linux-amd64/helm" "$d/helm"
+          chmod +x "$d"/kind "$d"/kubectl "$d"/helm
+          echo "$d" >> "$GITHUB_PATH"
+
+      - name: Fetch the openbao chart at the pinned commit
+        run: |
+          set -eu
+          git clone --quiet https://github.com/krateo-platformops/openbao.git "$RUNNER_TEMP/openbao"
+          git -C "$RUNNER_TEMP/openbao" checkout --quiet --detach "$OPENBAO_REF"
+          [ "$(git -C "$RUNNER_TEMP/openbao" rev-parse HEAD)" = "$OPENBAO_REF" ]
+
+      - name: Tool versions
+        run: |
+          kind version; kubectl version --client; helm version --short; jq --version; gpg --version | head -1; python3 --version; docker --version
+
+      - name: hack/e2e.sh
+        env:
+          OPENBAO_DIR: ${{ runner.temp }}/openbao
+          E2E_LOG: ${{ runner.temp }}/e2e.log
+          E2E_ONLY: ${{ matrix.only }}
+          E2E_NODE_TMPFS_MB: ${{ matrix.tmpfs }}
+          E2E_OTEL: ${{ matrix.otel }}
+        run: bash hack/e2e.sh
+
+      - name: Every expected group reports PASS in the summary
+        if: always()
+        env:
+          EXPECTED_GROUPS: ${{ matrix.groups }}
+        run: |
+          set -u
+          log=$RUNNER_TEMP/e2e.log
+          [ -s "$log" ] || { echo "no e2e log: the run produced nothing"; exit 1; }
+          bad=0
+          for g in $EXPECTED_GROUPS; do
+            grep -qE "^\[e2e [0-9:]+\] $g: PASS \(pass=[0-9]+ fail=0 instrument=0\)" "$log" || { echo "group $g did not report PASS"; bad=1; }
+          done
+          grep -qE '^\[e2e [0-9:]+\] OVERALL: PASS$' "$log" || { echo "OVERALL is not PASS"; bad=1; }
+          { echo '### e2e groups (${{ matrix.name }})'; echo '```'; grep -E '^\[e2e [0-9:]+\] ([A-Za-z]+: (PASS|FAIL|INSTRUMENT)|OVERALL)' "$log" | sed -E 's/^\[e2e [0-9:]+\] //'; echo '```'
+            echo '### Object Lock lines'; echo '```'; grep -E '\] (LK|LKC) / ' "$log" | cut -c1-300; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $bad
+
+      - name: Scan the log for credentials before it is published
+        id: scan
+        if: always()
+        run: |
+          set -u
+          pat='(hvs|hvb|hvr)\.[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY'
+          printf 'hvs.%s\n' abcdefghijklmnopqrstuvwxyz0123 > "$RUNNER_TEMP/planted"
+          grep -qE "$pat" "$RUNNER_TEMP/planted" || { echo "the scanner missed a planted token: it proves nothing"; exit 1; }
+          if grep -qE "$pat" "$RUNNER_TEMP/e2e.log"; then echo "credential-like text in the log, lines (first 12 characters only):"; grep -nE "$pat" "$RUNNER_TEMP/e2e.log" | cut -c1-12; exit 1; fi
+          echo "log is clean"
+
+      - name: Upload the scanned log
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-log-${{ matrix.name }}
+          path: ${{ runner.temp }}/e2e.log
+          retention-days: 14
+          if-no-files-found: warn

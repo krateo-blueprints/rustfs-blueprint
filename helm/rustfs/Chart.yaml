@@ -1,0 +1,29 @@
+apiVersion: v2
+name: rustfs
+type: application
+# The CHART_VERSION placeholder, stamped from the release tag by release-oci. The published version is
+# the tag, exactly: tag 0.1.0 publishes rustfs 0.1.0 to oci://ghcr.io/krateo-blueprints/charts/rustfs.
+# It is deliberately NOT mirrored from the upstream chart (the dependency below is pinned separately).
+# A released tag is never re-cut; bump the tag instead.
+version: CHART_VERSION
+# appVersion is intentionally absent: the upstream chart's appVersion is its own, and this chart has no
+# application version of its own to invent.
+icon: https://raw.githubusercontent.com/krateo-platformops/.github/main/brand/logo.svg
+home: https://github.com/krateo-blueprints/rustfs-blueprint
+sources:
+  - https://github.com/krateo-blueprints/rustfs-blueprint
+keywords:
+  - object-storage
+  - s3
+  - object-lock
+maintainers:
+  - name: krateo
+# VENDORED: charts/rustfs-1.1.0.tgz is committed next to Chart.lock. The upstream chart is published on an
+# https Helm repository (https://charts.rustfs.com) and not on OCI, and the shared release-oci workflow
+# is called with vendored_dependencies: true, which packages exactly this archive and fails when it is
+# missing or disagrees with Chart.lock. hack/check-vendored.sh (run by lint.yaml) additionally verifies
+# the archive's sha256 against the digest in the upstream index.
+dependencies:
+  - name: rustfs
+    version: "1.1.0"
+    repository: https://charts.rustfs.com
