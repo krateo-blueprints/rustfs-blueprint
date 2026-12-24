@@ -255,7 +255,8 @@ Y
   K -n otel wait --for=condition=Ready pod/scrape --timeout=120s >>"$LOG" 2>&1 || fatal run otel "the scrape pod did not start"
   OTEL_ENV='    - {name: RUSTFS_OBS_ENDPOINT, value: "http://otel-collector.otel.svc:4318"}
     - {name: RUSTFS_OBS_TRACES_EXPORT_ENABLED, value: "false"}
-    - {name: RUSTFS_OBS_LOGS_EXPORT_ENABLED, value: "false"}'
+    - {name: RUSTFS_OBS_LOGS_EXPORT_ENABLED, value: "false"}
+    - {name: RUSTFS_CAPACITY_SCHEDULED_INTERVAL, value: "30"}'
   OTEL_PORT=", 4318"
   record run "an OpenTelemetry Collector receives the store's metrics" INFO "$OTEL_IMAGE"
 fi

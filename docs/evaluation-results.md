@@ -1,3 +1,14 @@
+---
+type: Log
+title: rustfs-blueprint evaluation results
+description: What was tested, what was only read in the upstream documentation, and what is unknown.
+resource: rustfs
+tags:
+  - krateo
+  - blueprint
+  - object-storage
+timestamp: 2026-12-24T00:00:00+00:00
+---
 # Evaluation results (RustFS 1.1.0, four servers, one drive each)
 
 Each line says how it is known: **T** tested, **D** read in the upstream documentation, **U** unknown.
@@ -16,7 +27,7 @@ Image: `rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825c
 | Key-service token expiry (60 s TTL, 90 s max TTL) | The store logs in again by itself, no restart. One write about 160 s after the restart, after the first tokens had expired, failed with 503; a write at 350 s succeeded. Whether the failed request triggered the new login was not determined. | T (group TTL) |
 | Full store | HTTP 503, no partial object or unfinished upload left, older objects readable, small objects still accepted, pods stay Ready. Adding space recovered it in 1 s without a restart. Object Lock prevented freeing space. | T (group CAP) |
 | Memory and CPU per server (container cgroup) | At rest (60 objects of 4 MiB): 11-15m CPU, 239-250 MiB each, sum 51m / 978 MiB. Four writers (64 KB, 0.1 s pause): 98-111m, 254-262 MiB each, sum 417m / 1027 MiB. Heal of one wiped server (22 s): peak 409m on the healing server, 170-184m on the others, 266-274 MiB on the others. | T |
-| Metrics | The store pushes OTLP only; there is no Prometheus scrape endpoint. Metric names are listed in the documentation. Behaviour (readiness falling to 0, capacity changing): the test collector was misconfigured, so nothing was measured. | D; behaviour U |
+| Metrics | The store pushes OTLP only; there is no Prometheus scrape endpoint. Lost writes do not show in `rustfs_runtime_readiness_ready` or `/health/ready`: both follow reads, which still work with two of four servers. The signal is HTTP 503 from `/minio/health/cluster` and `rustfs_cluster_health_ready{probe="write"}` = 0. That metric is only updated when somebody calls the endpoint, so an alert needs a regular call. `rustfs_capacity_current_bytes` is measured every 600 s by default (`RUSTFS_CAPACITY_SCHEDULED_INTERVAL`). | Readiness staying 1: T; the rest D, checked by group RES |
 | Licence | Apache 2.0. | D |
 
 ## Upstream pages read
@@ -39,4 +50,4 @@ Runs on a disposable Linux machine, one machine each, groups run one after the o
 - first run: TTL (setup failed), DR (rolling restart controls failed; two servers gone with volumes kept; two volumes lost), RES (collector rejected the configuration).
 - final run: ROLL (commit 840f43b), TTL, LOST, RES (all from the same job tarball; group scripts under `hack/e2e/`).
 
-Known gaps: the metrics behaviour; the retries-off rolling restart; a single run per case on the VM (no repetition); one client type (aws CLI); objects up to 5 MiB and a 20 MiB multipart object only; no soak.
+Known gaps: the retries-off rolling restart; a single run per case on the VM (no repetition); one client type (aws CLI); objects up to 5 MiB and a 20 MiB multipart object only; no soak.
