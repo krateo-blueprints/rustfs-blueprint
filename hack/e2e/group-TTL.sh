@@ -64,6 +64,15 @@ new=$(wc -l < "$WORK/ttl-t2.txt" | tr -d ' ')
 S1=$(store_state); [ "$S0" = "$S1" ] && record TTL "the store pods were not restarted during the test (same uids and restart counts)" PASS "$S1" || record TTL "the store pods were not restarted during the test" FAIL "before: $S0 after: $S1"
 record TTL "store log lines about the login (last 3, cut)" INFO "$(K -n $NS logs rustfs-0 -c rustfs --tail=500 2>&1 | grep -iE 'login|token|vault' | tail -3 | cut -c1-200 | tr '\n' '|')"
 
+# The same maximum lifetime, but a key-service timeout of 5 s instead of 30 s: the store then refuses a login only for its last 5 s.
+# This needs no change to the key service. Measured, with a bound; the periodic login below is the setting without any pause.
+K -n $NS set env sts/rustfs -c rustfs RUSTFS_KMS_TIMEOUT_SECS=5 >/dev/null 2>&1 || fatal TTL "short timeout" "cannot set the variable"
+sleep 5; wait_ready 600s || fatal TTL "restart" "not Ready with the short timeout"
+sleep 100; write_loop ttl/short 240 > "$WORK/ttl-short.txt" 2>/dev/null
+ok=$(count ok "$WORK/ttl-short.txt"); bad=$(count bad "$WORK/ttl-short.txt"); lb=$(longest_bad "$WORK/ttl-short.txt")
+{ [ $ok -ge 20 ] && [ $lb -le 10 ]; } && record TTL "with a key-service timeout of 5 s the pause stays within 10 s" PASS "$bad of $((ok+bad)) writes refused in 240 s, longest time in a row $lb s" || record TTL "with a key-service timeout of 5 s the pause stays within 10 s" FAIL "ok=$ok bad=$bad, $lb s"
+K -n $NS set env sts/rustfs -c rustfs RUSTFS_KMS_TIMEOUT_SECS- >/dev/null 2>&1
+
 # The setting for a store that must not pause: a periodic login has no maximum lifetime, so every renewal gives the full period.
 pargs=(); for a in "${args[@]}"; do case "$a" in token_ttl=*|token_max_ttl=*|token_period=*) ;; *) pargs+=("$a");; esac; done
 bao_a write $ROLE "${pargs[@]}" token_ttl=0 token_max_ttl=0 token_period=120s >/dev/null 2>&1 || fatal TTL "periodic role" "cannot update the role"
