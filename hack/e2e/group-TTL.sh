@@ -60,7 +60,15 @@ measure() { # label, seconds, longest pause allowed
   record TTL "$label: do the pauses of the servers fall together" INFO "$(overlap)"
   [ "$(role_ttl)" = "60 90 0" ] && record TTL "$label, control: the role still has the short lifetimes at the end" PASS "60 90 0" || record TTL "$label, control: the role still has the short lifetimes at the end" INSTR "$(role_ttl)"
 }
+op_codes $(( $(date +%s) + 300 )) & opid=$!
 measure "timeout 30 s" 300 40
+wait $opid
+for op in PutObject GetObject UploadPart CreateMultipartUpload ListObjectsV2; do
+  sum=$(cat "$WORK/ops-data.txt" "$WORK/ops-list.txt" | awk -v o=$op '$2==o{n[$3" "$4]++} END{for(k in n) printf "%s x%d, ", k, n[k]}')
+  grep -hq " $op 200 ok" "$WORK/ops-data.txt" "$WORK/ops-list.txt" && record TTL "answers to $op (HTTP status, code, how often)" INFO "$sum" || record TTL "control: $op works outside the pause" INSTR "${sum:-no answer recorded}"
+  # clients repeat 5xx and give up at 4xx: a pause must never look like a refusal
+  [ -z "$(cat "$WORK/ops-data.txt" "$WORK/ops-list.txt" | awk -v o=$op '$2==o && $4!="ok" && $3!="503"')" ] && record TTL "$op: during a pause a client gets 503 and nothing else" PASS "$sum" || record TTL "$op: during a pause a client gets 503 and nothing else" FAIL "$sum"
+done
 S1=$(store_state); [ "$S0" = "$S1" ] && record TTL "the store pods were not restarted during the test (same uids and restart counts)" PASS "$S1" || record TTL "the store pods were not restarted during the test" FAIL "before: $S0 after: $S1"
 
 # the blueprint's own value
