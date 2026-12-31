@@ -44,7 +44,8 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $fn }}-boots
 subjects:
   - {kind: ServiceAccount, name: {{ $fn }}-bootstrap, namespace: {{ $ns }}}
 {{- end }}
-{{- /* one Role per distinct namespace that receives identity Secrets */}}
+{{- /* one Role per distinct namespace that receives identity Secrets. Its name carries the store's namespace: two stores may
+serve the same consumer namespace, and each needs its own Role there. */}}
 {{- $byNs := dict }}
 {{- range .Values.identities }}
 {{- $names := get $byNs .secret.namespace | default list }}
@@ -55,7 +56,7 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ $fn }}-bootstrap-identities
+  name: {{ $fn }}-bootstrap-identities-{{ $ns }}
   namespace: {{ $sns }}
   labels:
     {{- include "rfbp.labels" $ | nindent 4 }}
@@ -71,11 +72,11 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ $fn }}-bootstrap-identities
+  name: {{ $fn }}-bootstrap-identities-{{ $ns }}
   namespace: {{ $sns }}
   labels:
     {{- include "rfbp.labels" $ | nindent 4 }}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $fn }}-bootstrap-identities}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $fn }}-bootstrap-identities-{{ $ns }}}
 subjects:
   - {kind: ServiceAccount, name: {{ $fn }}-bootstrap, namespace: {{ $ns }}}
 {{- end }}
