@@ -18,7 +18,7 @@ Wraps the upstream [RustFS](https://github.com/rustfs/rustfs) Helm chart as a Kr
 |---|---|
 | published | `oci://ghcr.io/krateo-blueprints/charts/rustfs` |
 | channel | operators |
-| chart version | the release tag, a plain `X.Y.Z` (first: `0.1.0`); the dependency is upstream `1.1.0`, vendored |
+| chart version | the release tag, a plain `X.Y.Z` (first: `0.1.1`); the dependency is upstream `1.1.0`, vendored |
 | generated kind | `Rustfs` |
 
 It adds a Retain StorageClass, an in-cluster root credential, declarative buckets (Object Lock, SSE-KMS) and identities

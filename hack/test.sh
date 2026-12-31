@@ -6,7 +6,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 c=$("$here/hack/stamp.sh")
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-fix="$c/ci/values-full.yaml"
+fix="$c/ci/full-values.yaml"
 
 echo "== helm lint and template (full fixture)"
 helm lint "$c" -f "$fix" </dev/null | grep -E 'ERROR|chart\(s\)'
@@ -81,7 +81,7 @@ r=$(scan "$out/full.yaml"); [ -z "$r" ] || { echo "FAIL: $r"; exit 1; }
 echo "clean"
 echo "== the scripts never trace and never echo a secret"
 # no credential reaches a bootstrap container through the environment: no secretKeyRef, no envFrom, in the Job or the CronJob
-for f in helm/rustfs/ci/values-full.yaml; do
+for f in helm/rustfs/ci/full-values.yaml; do
   rendered=$(helm template rfbp "$c" -f "$here/$f" -s templates/bootstrap-job.yaml) || { echo "FAIL: bootstrap does not render"; exit 1; }
   printf '%s\n' "$rendered" | grep -nE 'secretKeyRef|secretRef|envFrom|RUSTFS_SECRET_KEY|ROOT_SK|USER_SK' && { echo "FAIL: a bootstrap container takes a credential from the environment"; exit 1; }
   printf '%s\n' "$rendered" | grep -q 'name: root-secret' || { echo "FAIL: the bootstrap does not mount the root Secret as a file (control)"; exit 1; }

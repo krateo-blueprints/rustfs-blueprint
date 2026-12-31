@@ -6,7 +6,7 @@ templates:
   - charts/rustfs/templates/ingress.yaml
   - templates/storageclass.yaml
 values:
-  - ../ci/values-full.yaml
+  - ../ci/full-values.yaml
 release:
   name: rs
   namespace: store
