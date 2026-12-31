@@ -12,6 +12,7 @@ oci://ghcr.io/krateo-blueprints/charts/rustfs on the operators channel.
 - docs/overview.md
 - docs/usage.md
 - docs/configuration.md
+- docs/backup.md
 - docs/release.md
 - helm/rustfs/values.schema.json
 - hack/check-vendored.sh
