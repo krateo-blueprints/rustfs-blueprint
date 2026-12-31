@@ -29,5 +29,6 @@ with one Secret each, Kubernetes authentication to OpenBao, and a NetworkPolicy.
 - [overview.md](overview.md): how the pieces fit
 - [usage.md](usage.md): prerequisites, bootstrap semantics, operations
 - [configuration.md](configuration.md): the value surface
+- [backup.md](backup.md): what protects the data, and how to copy it
 - [api.md](api.md): the generated CRD
 - [release.md](release.md): releasing

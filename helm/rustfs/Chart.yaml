@@ -1,6 +1,7 @@
 apiVersion: v2
 name: rustfs
 type: application
+description: An S3 object store (RustFS) with four or more servers, buckets that lock their objects against deletion, and encryption with keys from OpenBao. Needs OpenBao and a network that enforces NetworkPolicy. Backups are not included.
 # The CHART_VERSION placeholder, stamped from the release tag by release-oci. The published version is
 # the tag, exactly: tag 0.1.0 publishes rustfs 0.1.0 to oci://ghcr.io/krateo-blueprints/charts/rustfs.
 # It is deliberately NOT mirrored from the upstream chart (the dependency below is pinned separately).
@@ -12,6 +13,8 @@ icon: https://raw.githubusercontent.com/krateo-platformops/.github/f3ec1b9a1b91c
 home: https://github.com/krateo-blueprints/rustfs-blueprint
 sources:
   - https://github.com/krateo-blueprints/rustfs-blueprint
+annotations:
+  krateo.io/source-repo: https://github.com/krateo-blueprints/rustfs-blueprint
 keywords:
   - object-storage
   - s3

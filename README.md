@@ -66,11 +66,17 @@ credential in values. See [docs/configuration.md](docs/configuration.md).
 ## Examples
 
 - [examples/basic](examples/basic/README.md): two buckets, two identities and the NetworkPolicy.
+- [examples/backup](examples/backup/README.md): copy a bucket with all its versions and locks to a second store.
+
+## Backup
+
+**No backups are included.** Object Lock and four servers don't help when the cluster, its disks or the key in OpenBao are lost. See
+[docs/backup.md](docs/backup.md) for two tested ways to copy a bucket, and what each one loses.
 
 ## Docs
 
 - [docs/index.md](docs/index.md), [docs/overview.md](docs/overview.md), [docs/usage.md](docs/usage.md),
-  [docs/configuration.md](docs/configuration.md), [docs/api.md](docs/api.md), [docs/examples.md](docs/examples.md),
+  [docs/configuration.md](docs/configuration.md), [docs/backup.md](docs/backup.md), [docs/api.md](docs/api.md), [docs/examples.md](docs/examples.md),
   [docs/release.md](docs/release.md), [docs/log.md](docs/log.md)
 
 ## Develop & release
