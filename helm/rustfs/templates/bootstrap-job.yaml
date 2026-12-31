@@ -2,8 +2,9 @@
 {{- include "rfbp.guards" . -}}
 {{- $fn := include "rfbp.fullname" . -}}
 {{- $cfg := include (print $.Template.BasePath "/bootstrap-config.yaml") . -}}
-{{- $hash := printf "%s%s%s%s" $cfg (include "rfbp.toolsImage" .) (include "rfbp.serverImage" .) (include "rfbp.s3Endpoint" .) | sha256sum | trunc 8 -}}
-# One immutable Job per distinct bootstrap configuration (the name carries a hash of it). It creates or raises,
+{{- $hash := printf "%s%s" $cfg (include "rfbp.bootstrapPod" .) | sha256sum | trunc 8 -}}
+# One immutable Job per distinct bootstrap configuration (the name carries a hash of it and of the whole pod, because
+# Kubernetes refuses any change to the pod of an existing Job). It creates or raises,
 # never shortens, never deletes, and fails on drift. See docs/usage.md.
 apiVersion: batch/v1
 kind: Job

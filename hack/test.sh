@@ -51,6 +51,23 @@ helm template rs "$mut/rustfs" -n store -f "$fix" -f "$out/noprov.yaml" -s templ
 rm -rf "$mut"
 echo "refused naming the key; the guard-less mutant renders (the guard is what refuses)"
 
+echo "== a value that changes the pod of a Job also changes the Job's name (Kubernetes refuses a change to the pod of an existing Job)"
+jobs() { # extra helm arguments: one line per Job, "name hash-of-its-pod"
+  helm template rs "$c" -n store -f "$fix" "$@" </dev/null | awk '/^---/{f=0;n="";p=0} /^kind: Job$/{f=1} f&&/^  name:/&&n==""{n=$2} f&&/^  template:/{p=1} f&&p{print n"|"$0}' > "$out/jobs.raw"
+  for j in $(cut -d'|' -f1 "$out/jobs.raw" | sort -u); do echo "$j $(grep "^$j|" "$out/jobs.raw" | cut -d'|' -f2- | grep -v "$j" | cksum | cut -d' ' -f1)"; done
+}
+jobs > "$out/j0"; [ "$(wc -l < "$out/j0" | tr -d ' ')" = 2 ] || { echo "FAIL: expected the root-secret and the bootstrap Job: $(cat "$out/j0")"; exit 1; }
+jobs > "$out/j1"; cmp -s "$out/j0" "$out/j1" || { echo "FAIL: two identical renders differ"; exit 1; }
+for v in bootstrap.resources.requests.cpu=17m bootstrap.toolsImage.pullPolicy=Always bootstrap.waitTimeoutSeconds=77 rustfs.image.rustfs.pullPolicy=Always; do
+  jobs --set "$v" > "$out/j1"
+  cmp -s "$out/j0" "$out/j1" && { echo "FAIL: $v changes no Job, so it proves nothing"; exit 1; }
+  while read -r n h; do
+    old=$(awk -v n="$n" '$1==n{print $2}' "$out/j0")
+    [ -z "$old" ] || [ "$old" = "$h" ] || { echo "FAIL: $v changes the pod of $n under the same name"; exit 1; }
+  done < "$out/j1"
+  echo "new name: $v"
+done
+
 echo "== no key material and no Secret in the render (detector proven on planted controls first)"
 scan() {
   grep -q '^kind: Secret' "$1" && echo "a Secret is rendered"

@@ -75,6 +75,16 @@ listing prefix"). A `listPrefix` is therefore only a listing limit. The e2e asse
 `networkPolicy.ingress.from` lists clients for every identity; each identity can also declare its own `client`
 (`namespaceSelector` and/or `podSelector`, ANDed inside one peer), which the NetworkPolicy adds to the S3 ingress.
 
+## Changing values later
+
+- Values that change the server's pod (`rustfs.resources`, `rustfs.image`, `rustfs.extraEnv`) restart the four servers one after the other.
+- Values under `rustfs.config` reach the servers as environment variables from a ConfigMap. The upstream chart does not restart the
+  servers when only that ConfigMap changes, so they keep the old value until
+  `kubectl -n <namespace> rollout restart statefulset/rustfs`.
+- The first update after the installation restarts the servers once: the upstream chart notes a checksum of the root Secret on the pods, and
+  that Secret does not exist yet when the chart is first rendered.
+- The PVC size and the drives per node cannot be changed (see [usage.md](usage.md)).
+
 ## Upgrade caveats (RustFS 1.1.0)
 
 - Existing volumes must be writable by UID/GID 10001 (the chart sets fsGroup and runAsUser 10001).
