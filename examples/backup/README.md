@@ -1,3 +1,14 @@
+---
+type: Example
+title: Copy a bucket to a second store
+description: A script that copies every version of a bucket, with its locks and metadata, to a second store.
+resource: rustfs
+tags:
+  - krateo
+  - example
+  - object-storage
+timestamp: 2026-12-31T00:00:00+00:00
+---
 # Copy a bucket to a second store
 
 `copy.sh` copies every version of one bucket to the bucket of the same name in a second store. What it keeps and what it
