@@ -58,6 +58,9 @@ storageClass: {provisioner: cinder.csi.openstack.org, parameters: {type: <volume
 storageClass: {provisioner: rancher.io/local-path, allowVolumeExpansion: false}
 ```
 
+A StorageClass belongs to the whole cluster, so a second store in the same cluster needs its own class name:
+`rustfs.storageclass.name`.
+
 The tools image for the two Secret-writing Jobs is pulled from `docker.io` by default and pinned by digest; set
 `bootstrap.toolsImage.registry` to use a mirror.
 

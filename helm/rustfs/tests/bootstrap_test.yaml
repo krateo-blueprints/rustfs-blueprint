@@ -91,6 +91,8 @@ tests:
     documentIndex: 3
     asserts:
       - equal: {path: 'rules[1].resourceNames', value: [writer-s3]}
+      - equal: {path: metadata.namespace, value: app-a}
+      - equal: {path: metadata.name, value: rustfs-bootstrap-identities-store}
       - equal: {path: 'rules[1].verbs', value: [get, patch]}
       - equal: {path: 'rules[0].verbs', value: [create]}
   - it: the root Secret Job is named by a hash and creates the Secret named by the upstream chart
