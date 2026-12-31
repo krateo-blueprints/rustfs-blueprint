@@ -12,7 +12,7 @@ timestamp: 2026-12-20T00:00:00+00:00
 ---
 # Log
 
-## Unreleased (first release: 0.1.0)
+## 0.1.1 (first release; 0.1.0 was never published)
 
 Initial chart: upstream rustfs 1.1.0 vendored; distributed only, at least four replicas; Retain StorageClass created by
 the chart; root credential generated in-cluster; declarative buckets with Object Lock and SSE-KMS default encryption;

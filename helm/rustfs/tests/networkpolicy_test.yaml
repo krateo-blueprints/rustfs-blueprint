@@ -2,7 +2,7 @@ suite: NetworkPolicy
 templates:
   - templates/networkpolicy.yaml
 values:
-  - ../ci/values-full.yaml
+  - ../ci/full-values.yaml
 release:
   name: rs
   namespace: store

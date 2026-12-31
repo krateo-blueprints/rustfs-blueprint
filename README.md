@@ -43,7 +43,7 @@ core-provider, which generates a `Rustfs` CRD from this chart's `values.schema.j
 
 ```yaml
 - name: rustfs
-  version: "0.1.0"
+  version: "0.1.1"
   repo: oci://ghcr.io/krateo-blueprints/charts
 ```
 

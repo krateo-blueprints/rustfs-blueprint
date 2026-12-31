@@ -5,7 +5,7 @@ templates:
   - templates/bootstrap-rbac.yaml
   - templates/root-secret-job.yaml
 values:
-  - ../ci/values-full.yaml
+  - ../ci/full-values.yaml
 release:
   name: rs
   namespace: store
